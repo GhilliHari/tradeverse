@@ -1,4 +1,5 @@
 
+import time
 import logging
 import pyotp
 from datetime import datetime
@@ -9,11 +10,12 @@ logger = logging.getLogger("AngelClient")
 print("--- ANGEL CLIENT VERSION: 2.1 (MANUAL_LTP_FIX) ---")
 
 class AngelClient:
-    def __init__(self, api_key, client_id, password, totp_key=None):
+    def __init__(self, api_key, client_id, password, totp_key=None, source_ip=None):
         self.api_key = api_key
         self.client_id = client_id
         self.password = password
         self.totp_key = totp_key
+        self.source_ip = source_ip
         self.smart_api = None
         self.token_map = {} # Cache for symbol -> token
         self.failed_token_cache = {} # Cooldown cache for failed token lookups: symbol -> timestamp
@@ -89,6 +91,42 @@ class AngelClient:
             self.smart_api.clientPublicIP = self.clientPublicIP
             import socket
             socket.setdefaulttimeout(15) # Global fallback
+
+            # Bind to specific local source IP if available on this host (e.g. secondary IP 10.0.0.107 on Oracle Cloud)
+            if self.source_ip:
+                try:
+                    from requests.adapters import HTTPAdapter
+                    
+                    class SourceIPAdapter(HTTPAdapter):
+                        def __init__(self, sip, **kwargs):
+                            self.sip = sip
+                            super().__init__(**kwargs)
+                        def init_poolmanager(self, *args, **kwargs):
+                            kwargs['source_address'] = (self.sip, 0)
+                            return super().init_poolmanager(*args, **kwargs)
+
+                    test_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    test_sock.bind((self.source_ip, 0))
+                    test_sock.close()
+
+                    bound_sess = requests.Session()
+                    adapter = SourceIPAdapter(self.source_ip)
+                    bound_sess.mount("https://", adapter)
+                    bound_sess.mount("http://", adapter)
+
+                    orig_smart_request = self.smart_api._request
+                    def bound_smart_request(route, method, parameters=None):
+                        old_requests_req = requests.request
+                        try:
+                            requests.request = bound_sess.request
+                            return orig_smart_request(route, method, parameters=parameters)
+                        finally:
+                            requests.request = old_requests_req
+
+                    self.smart_api._request = bound_smart_request
+                    logger.info(f"✅ [AngelClient {self.client_id}] Bound SmartConnect to local source IP: {self.source_ip}")
+                except Exception as b_err:
+                    logger.info(f"ℹ️ [AngelClient {self.client_id}] Source IP {self.source_ip} not bindable on this machine ({b_err}). Using default network.")
             
             # Generate TOTP if key is provided
             totp_val = None
@@ -1026,7 +1064,7 @@ class AngelClient:
             logger.debug(f"Futures basis check fallback for {base_idx}: {fe}")
             return {"available": False, "index": base_idx}
 
-    def place_order(self, variety, exchange, tradingsymbol, transaction_type, quantity, product, order_type, price=None, validity="DAY", tag=None):
+    def place_order(self, variety="NORMAL", exchange="NFO", tradingsymbol=None, transaction_type="BUY", quantity=1, product="MIS", order_type="LIMIT", price=None, trigger_price=None, validity="DAY", tag=None):
         if not self.smart_api:
             raise Exception("Broker not connected")
             
@@ -1051,8 +1089,12 @@ class AngelClient:
                 # RESOLVE SYMBOL AND TOKEN (Standard Fix)
                 res_exchange, res_symbol, res_token = self._get_token_and_exchange(f"{exchange}:{tradingsymbol}")
             
+            final_variety = variety or "NORMAL"
+            if "STOPLOSS" in str(order_type).upper() and final_variety == "NORMAL":
+                final_variety = "STOPLOSS"
+
             orderparams = {
-                "variety": "NORMAL", 
+                "variety": final_variety, 
                 "tradingsymbol": res_symbol, # Use resolved symbol (e.g. SBIN-EQ)
                 "symboltoken": res_token,
                 "transactiontype": transaction_type,
@@ -1063,12 +1105,14 @@ class AngelClient:
                 "price": price if price else 0,
                 "quantity": quantity
             }
+            if trigger_price is not None and float(trigger_price) > 0:
+                orderparams["triggerprice"] = str(round(float(trigger_price), 1))
             
             if not orderparams["symboltoken"]:
                  raise Exception(f"Could not resolve token for {tradingsymbol}")
             
             # Log the final parameters being sent
-            logger.info(f"Placing Angel Order: {res_symbol} ({res_token}) Qty:{quantity} {transaction_type}")
+            logger.info(f"Placing Angel Order: {res_symbol} ({res_token}) Qty:{quantity} {transaction_type} Variety:{final_variety}")
 
             if self.api_key == "api_key" or "MagicMock" in type(self.smart_api).__name__:
                 order_id = self.smart_api.placeOrder(orderparams)
@@ -1101,7 +1145,7 @@ class AngelClient:
             logger.error(f"Angel Order Placement Error: {e}")
             raise
 
-    def modify_order(self, order_id, price=None, quantity=None, order_type="LIMIT", variety="NORMAL", product="MIS", tradingsymbol=None, exchange="NFO", symboltoken=None, transaction_type=None, **kwargs):
+    def modify_order(self, order_id, price=None, trigger_price=None, quantity=None, order_type="LIMIT", variety="NORMAL", product="MIS", tradingsymbol=None, exchange="NFO", symboltoken=None, transaction_type=None, **kwargs):
         if not self.smart_api:
             raise Exception("Broker not connected")
         try:
@@ -1111,8 +1155,13 @@ class AngelClient:
             res_symbol = tradingsymbol
             if not res_token and tradingsymbol:
                 _, res_symbol, res_token = self._get_token_and_exchange(f"{exchange}:{tradingsymbol}")
+            
+            final_variety = variety or "NORMAL"
+            if "STOPLOSS" in str(order_type).upper() and final_variety == "NORMAL":
+                final_variety = "STOPLOSS"
+
             orderparams = {
-                "variety": variety or "NORMAL",
+                "variety": final_variety,
                 "orderid": str(order_id),
                 "ordertype": order_type,
                 "producttype": angel_product,
@@ -1123,11 +1172,55 @@ class AngelClient:
                 "symboltoken": res_token or "",
                 "exchange": exchange
             }
-            logger.info(f"Modifying Angel Order {order_id}: Price={price}, Qty={quantity}")
+            tp = trigger_price if trigger_price is not None else (kwargs.get("trigger_price") or kwargs.get("triggerprice"))
+            if tp is not None and float(tp) > 0:
+                orderparams["triggerprice"] = str(round(float(tp), 1))
+
+            logger.info(f"Modifying Angel Order {order_id}: Price={price}, Trigger={tp}, Qty={quantity}")
             return self.smart_api.modifyOrder(orderparams)
         except Exception as e:
             logger.error(f"Angel Order Modification Error: {e}")
             raise
+
+    def place_stoploss_order(self, exchange: str, tradingsymbol: str, transaction_type: str, quantity: int, trigger_price: float, price: float = None, product: str = "MIS"):
+        """
+        Places a guaranteed exchange-registered Stop-Loss Limit (SL-L) order directly on Angel One.
+        For long positions, transaction_type is 'SELL', triggers at trigger_price, with limit price slightly below.
+        """
+        if price is None:
+            # 1.5% below trigger price for sell SL-L to guarantee fill on trigger
+            price = round(trigger_price * 0.985, 1) if transaction_type.upper() == "SELL" else round(trigger_price * 1.015, 1)
+        price = max(0.5, round(price, 1))
+        trigger_price = max(0.5, round(trigger_price, 1))
+        logger.info(f"🛡️ [ExchangeSL] Placing Angel One SL-L: {exchange}:{tradingsymbol} {transaction_type} x {quantity} (Trigger: ₹{trigger_price:.2f}, Price: ₹{price:.2f})")
+        return self.place_order(
+            variety="STOPLOSS",
+            exchange=exchange,
+            tradingsymbol=tradingsymbol,
+            transaction_type=transaction_type,
+            quantity=quantity,
+            product=product,
+            order_type="STOPLOSS_LIMIT",
+            price=price,
+            trigger_price=trigger_price
+        )
+
+    def get_live_tick(self, symbol_or_token: str) -> float:
+        """
+        Returns cached real-time WebSocket tick price if available.
+        """
+        cache = getattr(self, "_live_tick_cache", None)
+        if cache and symbol_or_token in cache:
+            return float(cache[symbol_or_token].get("ltp", 0.0) or 0.0)
+        return 0.0
+
+    def update_live_tick(self, token: str, ltp: float):
+        """
+        Updates memory tick cache from WebSocket or high-frequency quote feed.
+        """
+        if not hasattr(self, "_live_tick_cache"):
+            self._live_tick_cache = {}
+        self._live_tick_cache[token] = {"ltp": float(ltp), "timestamp": time.time()}
 
     def cancel_order(self, order_id, variety="NORMAL"):
         if not self.smart_api:

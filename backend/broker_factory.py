@@ -192,12 +192,15 @@ def get_angel_client_for_account(account_dict: dict):
     if not client_id or not api_key:
         return MockAngelClient(f"MOCK_{client_id or 'UNKNOWN'}")
 
+    source_ip = (account_dict.get("source_ip") or "").strip()
+
     cache_key = f"angel_account_{client_id}"
     cred_hash = _get_credentials_hash({
         "ANGEL_API_KEY": api_key,
         "ANGEL_CLIENT_ID": client_id,
         "ANGEL_PASSWORD": password,
-        "ANGEL_TOTP_KEY": totp_key
+        "ANGEL_TOTP_KEY": totp_key,
+        "SOURCE_IP": source_ip
     })
 
     cached_data = BROKER_CACHE.get(cache_key)
@@ -206,8 +209,8 @@ def get_angel_client_for_account(account_dict: dict):
         if hasattr(cached_client, "is_connected") and cached_client.is_connected():
             return cached_client
 
-    logger.info(f"Creating AngelClient instance for Account: {client_id} ({account_dict.get('name', 'Account')})")
-    client = AngelClient(api_key, client_id, password, totp_key)
+    logger.info(f"Creating AngelClient instance for Account: {client_id} ({account_dict.get('name', 'Account')}) [Source IP: {source_ip or 'Default'}]")
+    client = AngelClient(api_key, client_id, password, totp_key, source_ip=source_ip)
     BROKER_CACHE[cache_key] = {
         "client": client,
         "credentials_hash": cred_hash

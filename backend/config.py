@@ -144,6 +144,7 @@ class Config:
             totp = (os.getenv(f"{prefix}TOTP_KEY") or "").strip()
             aname = (os.getenv(f"{prefix}NAME") or f"Account {idx}").strip()
             is_act = (os.getenv(f"{prefix}ACTIVE", "true") or "true").strip().lower() in ("true", "1", "yes")
+            sip = (os.getenv(f"{prefix}SOURCE_IP") or ("10.0.0.107" if idx == 2 else "")).strip()
             if cid and akey and cid not in seen_ids:
                 accounts_out.append({
                     "account_id": cid,
@@ -153,6 +154,7 @@ class Config:
                     "api_key": akey,
                     "totp_key": totp,
                     "active": is_act,
+                    "source_ip": sip,
                 })
                 seen_ids.add(cid)
 
