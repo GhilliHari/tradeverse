@@ -23075,6 +23075,252 @@
       "symbol": "MIDCPNIFTY"
     },
     {
+      "timestamp": "2026-11-27T14:55:00",
+      "symbol": "BANKNIFTY",
+      "paper_trade_id": "SIM_20261127_1455_BANKNIFTY",
+      "prediction": {
+        "signal": "BUY_PE",
+        "strike": 63300,
+        "confidence": 0.9218,
+        "entry_price": 437.39,
+        "model_scores": {
+          "technical": -0.72,
+          "tft": -1.0,
+          "rl": -1.0,
+          "sentiment": -0.56,
+          "options": -0.6,
+          "order_flow": -0.05,
+          "pattern": -0.86
+        },
+        "regime": "POWER_HOUR_TREND"
+      },
+      "market_context": {
+        "spot_price": 63150.0,
+        "vix": 16.53,
+        "regime": "POWER_HOUR_TREND",
+        "order_book": {
+          "bids": [
+            {
+              "price": 63147.5,
+              "qty": 550
+            },
+            {
+              "price": 63145.0,
+              "qty": 600
+            },
+            {
+              "price": 63142.5,
+              "qty": 650
+            },
+            {
+              "price": 63140.0,
+              "qty": 700
+            },
+            {
+              "price": 63137.5,
+              "qty": 750
+            }
+          ],
+          "asks": [
+            {
+              "price": 63152.5,
+              "qty": 550
+            },
+            {
+              "price": 63155.0,
+              "qty": 600
+            },
+            {
+              "price": 63157.5,
+              "qty": 650
+            },
+            {
+              "price": 63160.0,
+              "qty": 700
+            },
+            {
+              "price": 63162.5,
+              "qty": 750
+            }
+          ]
+        }
+      },
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:10:00",
+        "exit_price": 520.08,
+        "pnl": 2480.7,
+        "pnl_pct": 18.91,
+        "max_favorable": 547.64,
+        "max_adverse": 409.44,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED"
+    },
+    {
+      "timestamp": "2026-11-27T14:55:00",
+      "symbol": "FINNIFTY",
+      "paper_trade_id": null,
+      "prediction": {
+        "signal": "HOLD",
+        "strike": 30350,
+        "confidence": 0.45,
+        "entry_price": 0.0,
+        "model_scores": {
+          "technical": -0.31,
+          "tft": -1.0,
+          "rl": 0.0,
+          "sentiment": -0.43,
+          "options": 0.0,
+          "order_flow": 0.06,
+          "pattern": -0.66
+        },
+        "regime": "POWER_HOUR_TREND"
+      },
+      "market_context": {
+        "spot_price": 30332.4,
+        "vix": 16.53,
+        "regime": "POWER_HOUR_TREND",
+        "order_book": {
+          "bids": [
+            {
+              "price": 30329.9,
+              "qty": 550
+            },
+            {
+              "price": 30327.4,
+              "qty": 600
+            },
+            {
+              "price": 30324.9,
+              "qty": 650
+            },
+            {
+              "price": 30322.4,
+              "qty": 700
+            },
+            {
+              "price": 30319.9,
+              "qty": 750
+            }
+          ],
+          "asks": [
+            {
+              "price": 30334.9,
+              "qty": 550
+            },
+            {
+              "price": 30337.4,
+              "qty": 600
+            },
+            {
+              "price": 30339.9,
+              "qty": 650
+            },
+            {
+              "price": 30342.4,
+              "qty": 700
+            },
+            {
+              "price": 30344.9,
+              "qty": 750
+            }
+          ]
+        }
+      },
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:10:00",
+        "exit_price": 0.0,
+        "pnl": 0.0,
+        "pnl_pct": 0.0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED"
+    },
+    {
+      "timestamp": "2026-11-27T14:55:00",
+      "symbol": "MIDCPNIFTY",
+      "paper_trade_id": "SIM_20261127_1455_MIDCPNIFTY",
+      "prediction": {
+        "signal": "BUY_PE",
+        "strike": 14375,
+        "confidence": 0.96,
+        "entry_price": 91.59,
+        "model_scores": {
+          "technical": -0.92,
+          "tft": -1.0,
+          "rl": -1.0,
+          "sentiment": -0.62,
+          "options": -0.6,
+          "order_flow": -0.32,
+          "pattern": -0.96
+        },
+        "regime": "POWER_HOUR_TREND"
+      },
+      "market_context": {
+        "spot_price": 14355.5,
+        "vix": 16.53,
+        "regime": "POWER_HOUR_TREND",
+        "order_book": {
+          "bids": [
+            {
+              "price": 14353.0,
+              "qty": 550
+            },
+            {
+              "price": 14350.5,
+              "qty": 600
+            },
+            {
+              "price": 14348.0,
+              "qty": 650
+            },
+            {
+              "price": 14345.5,
+              "qty": 700
+            },
+            {
+              "price": 14343.0,
+              "qty": 750
+            }
+          ],
+          "asks": [
+            {
+              "price": 14358.0,
+              "qty": 550
+            },
+            {
+              "price": 14360.5,
+              "qty": 600
+            },
+            {
+              "price": 14363.0,
+              "qty": 650
+            },
+            {
+              "price": 14365.5,
+              "qty": 700
+            },
+            {
+              "price": 14368.0,
+              "qty": 750
+            }
+          ]
+        }
+      },
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:10:00",
+        "exit_price": 104.12,
+        "pnl": 1503.6,
+        "pnl_pct": 13.68,
+        "max_favorable": 108.29,
+        "max_adverse": 86.02,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED"
+    },
+    {
       "timestamp": "2026-11-27T14:55:55.053982",
       "paper_trade_id": null,
       "prediction": {
@@ -24071,6 +24317,252 @@
       "symbol": "MIDCPNIFTY"
     },
     {
+      "timestamp": "2026-11-27T15:10:00",
+      "symbol": "BANKNIFTY",
+      "paper_trade_id": "SIM_20261127_1510_BANKNIFTY",
+      "prediction": {
+        "signal": "BUY_PE",
+        "strike": 63100,
+        "confidence": 0.9272,
+        "entry_price": 390.55,
+        "model_scores": {
+          "technical": -1.0,
+          "tft": -1.0,
+          "rl": 0.0,
+          "sentiment": -0.65,
+          "options": -0.6,
+          "order_flow": -0.81,
+          "pattern": -1.0
+        },
+        "regime": "POWER_HOUR_TREND"
+      },
+      "market_context": {
+        "spot_price": 63036.35,
+        "vix": 16.52,
+        "regime": "POWER_HOUR_TREND",
+        "order_book": {
+          "bids": [
+            {
+              "price": 63033.8,
+              "qty": 550
+            },
+            {
+              "price": 63031.3,
+              "qty": 600
+            },
+            {
+              "price": 63028.8,
+              "qty": 650
+            },
+            {
+              "price": 63026.3,
+              "qty": 700
+            },
+            {
+              "price": 63023.8,
+              "qty": 750
+            }
+          ],
+          "asks": [
+            {
+              "price": 63038.8,
+              "qty": 550
+            },
+            {
+              "price": 63041.3,
+              "qty": 600
+            },
+            {
+              "price": 63043.8,
+              "qty": 650
+            },
+            {
+              "price": 63046.3,
+              "qty": 700
+            },
+            {
+              "price": 63048.8,
+              "qty": 750
+            }
+          ]
+        }
+      },
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:25:00",
+        "exit_price": 420.04,
+        "pnl": 884.7,
+        "pnl_pct": 7.55,
+        "max_favorable": 429.87,
+        "max_adverse": 381.88,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED"
+    },
+    {
+      "timestamp": "2026-11-27T15:10:00",
+      "symbol": "FINNIFTY",
+      "paper_trade_id": "SIM_20261127_1510_FINNIFTY",
+      "prediction": {
+        "signal": "BUY_PE",
+        "strike": 30350,
+        "confidence": 0.9191,
+        "entry_price": 205.53,
+        "model_scores": {
+          "technical": -1.0,
+          "tft": -1.0,
+          "rl": 0.0,
+          "sentiment": -0.65,
+          "options": -0.6,
+          "order_flow": -0.69,
+          "pattern": -1.0
+        },
+        "regime": "POWER_HOUR_TREND"
+      },
+      "market_context": {
+        "spot_price": 30285.6,
+        "vix": 16.52,
+        "regime": "POWER_HOUR_TREND",
+        "order_book": {
+          "bids": [
+            {
+              "price": 30283.1,
+              "qty": 550
+            },
+            {
+              "price": 30280.6,
+              "qty": 600
+            },
+            {
+              "price": 30278.1,
+              "qty": 650
+            },
+            {
+              "price": 30275.6,
+              "qty": 700
+            },
+            {
+              "price": 30273.1,
+              "qty": 750
+            }
+          ],
+          "asks": [
+            {
+              "price": 30288.1,
+              "qty": 550
+            },
+            {
+              "price": 30290.6,
+              "qty": 600
+            },
+            {
+              "price": 30293.1,
+              "qty": 650
+            },
+            {
+              "price": 30295.6,
+              "qty": 700
+            },
+            {
+              "price": 30298.1,
+              "qty": 750
+            }
+          ]
+        }
+      },
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:25:00",
+        "exit_price": 219.55,
+        "pnl": 841.2,
+        "pnl_pct": 6.82,
+        "max_favorable": 224.22,
+        "max_adverse": 200.28,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED"
+    },
+    {
+      "timestamp": "2026-11-27T15:10:00",
+      "symbol": "MIDCPNIFTY",
+      "paper_trade_id": "SIM_20261127_1510_MIDCPNIFTY",
+      "prediction": {
+        "signal": "BUY_PE",
+        "strike": 14375,
+        "confidence": 0.8921,
+        "entry_price": 96.33,
+        "model_scores": {
+          "technical": -1.0,
+          "tft": -1.0,
+          "rl": 0.0,
+          "sentiment": -0.65,
+          "options": -0.6,
+          "order_flow": -0.29,
+          "pattern": -1.0
+        },
+        "regime": "POWER_HOUR_TREND"
+      },
+      "market_context": {
+        "spot_price": 14346.4,
+        "vix": 16.52,
+        "regime": "POWER_HOUR_TREND",
+        "order_book": {
+          "bids": [
+            {
+              "price": 14343.9,
+              "qty": 550
+            },
+            {
+              "price": 14341.4,
+              "qty": 600
+            },
+            {
+              "price": 14338.9,
+              "qty": 650
+            },
+            {
+              "price": 14336.4,
+              "qty": 700
+            },
+            {
+              "price": 14333.9,
+              "qty": 750
+            }
+          ],
+          "asks": [
+            {
+              "price": 14348.9,
+              "qty": 550
+            },
+            {
+              "price": 14351.4,
+              "qty": 600
+            },
+            {
+              "price": 14353.9,
+              "qty": 650
+            },
+            {
+              "price": 14356.4,
+              "qty": 700
+            },
+            {
+              "price": 14358.9,
+              "qty": 750
+            }
+          ]
+        }
+      },
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:25:00",
+        "exit_price": 105.26,
+        "pnl": 1071.6,
+        "pnl_pct": 9.27,
+        "max_favorable": 108.24,
+        "max_adverse": 88.97,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED"
+    },
+    {
       "timestamp": "2026-11-27T15:10:57.549287",
       "paper_trade_id": null,
       "prediction": {
@@ -24805,8 +25297,16 @@
           ]
         }
       },
-      "actual_outcome": null,
-      "status": "PENDING",
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:36:01.499628",
+        "exit_price": 0.0,
+        "pnl": 0,
+        "pnl_pct": 0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED",
       "symbol": "NIFTY"
     },
     {
@@ -24880,8 +25380,16 @@
           ]
         }
       },
-      "actual_outcome": null,
-      "status": "PENDING",
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:37:05.070124",
+        "exit_price": 0.0,
+        "pnl": 0,
+        "pnl_pct": 0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED",
       "symbol": "BANKNIFTY"
     },
     {
@@ -24955,8 +25463,16 @@
           ]
         }
       },
-      "actual_outcome": null,
-      "status": "PENDING",
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:37:05.449057",
+        "exit_price": 0.0,
+        "pnl": 0,
+        "pnl_pct": 0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED",
       "symbol": "FINNIFTY"
     },
     {
@@ -25030,8 +25546,16 @@
           ]
         }
       },
-      "actual_outcome": null,
-      "status": "PENDING",
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:37:05.960674",
+        "exit_price": 0.0,
+        "pnl": 0,
+        "pnl_pct": 0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED",
       "symbol": "MIDCPNIFTY"
     },
     {
@@ -25105,8 +25629,16 @@
           ]
         }
       },
-      "actual_outcome": null,
-      "status": "PENDING",
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:41:09.809479",
+        "exit_price": 0.0,
+        "pnl": 0,
+        "pnl_pct": 0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED",
       "symbol": "NIFTY"
     },
     {
@@ -25180,8 +25712,16 @@
           ]
         }
       },
-      "actual_outcome": null,
-      "status": "PENDING",
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:42:14.089975",
+        "exit_price": 0.0,
+        "pnl": 0,
+        "pnl_pct": 0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED",
       "symbol": "BANKNIFTY"
     },
     {
@@ -25255,8 +25795,16 @@
           ]
         }
       },
-      "actual_outcome": null,
-      "status": "PENDING",
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:42:14.509637",
+        "exit_price": 0.0,
+        "pnl": 0,
+        "pnl_pct": 0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED",
       "symbol": "FINNIFTY"
     },
     {
@@ -25330,8 +25878,16 @@
           ]
         }
       },
-      "actual_outcome": null,
-      "status": "PENDING",
+      "actual_outcome": {
+        "exit_timestamp": "2026-11-27T15:42:15.408804",
+        "exit_price": 0.0,
+        "pnl": 0,
+        "pnl_pct": 0,
+        "max_favorable": 0.0,
+        "max_adverse": 0.0,
+        "holding_period_minutes": 15
+      },
+      "status": "COMPLETED",
       "symbol": "MIDCPNIFTY"
     }
   ]
