@@ -347,6 +347,18 @@ const LessonsLearned = () => {
                 { title: "^NSEI -> NIFTY Option-Chain Mapping", detail: "Explicitly matched '^NSEI' alongside 'NIFTY' in AngelClient.get_option_chain() and strike calculators so autonomous scans never misroute Nifty 50 spot (~25,950) to non-existent BANKNIFTY 26000 strikes." },
                 { title: "GEX Zero-OI False-Wall Prevention", detail: "Hardened GEXEngine.get_safety_gate() to verify is_live (total_ce_oi > 0) before checking Call/Put wall proximity, preventing empty OI snapshots from creating phantom Call Walls." }
             ]
+        },
+        {
+            category: "23. REAL-MONEY EXECUTION HARDENING & MULTI-ACCOUNT SAFETY (01-DEC-2026 POST-AUDIT)",
+            icon: ShieldAlert,
+            color: "text-rose-400",
+            borderColor: "border-rose-500/20",
+            bgColor: "bg-rose-500/5",
+            items: [
+                { title: "IST Monitor Integrity & Immediate Exchange SL-L", detail: "Eliminated naive-vs-aware datetime crashes in monitor_live_positions_step() and /api/cloud/pulse, registered Angel One STOPLOSS_LIMIT immediately on every autopilot fill, synced 1-lot Target 1 profit-locks to Exchange SL, and verified SL cancellation before software exits." },
+                { title: "Partial-Fill Protection & Non-Blocking Async Fan-Out", detail: "Fixed zero filledshares reporting as 100% filled, offloaded SmartExecutionEngine broker I/O to threads, returned PARTIAL_FILL with true broker fill prices, and restricted emergency MARKET exit fallbacks strictly to remaining unfilled quantity." },
+                { title: "Thread-Safe Source-IP Sessions & Multi-Account Kill Switch", detail: "Replaced global requests.request patching with per-instance bound HTTP sessions, expanded /api/broker/emergency & Telegram /close_all across all active accounts (cancelling STOPLOSS varieties), unified the persistent per-account RiskEngine singleton, and stripped secrets from settings.json & API responses." }
+            ]
         }
     ];
 

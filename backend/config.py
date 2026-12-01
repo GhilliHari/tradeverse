@@ -75,26 +75,22 @@ class Config:
     TRADING_MODE = os.getenv("TRADING_MODE", "AUTO").upper()
 
     def save(self):
+        """
+        Persists non-secret runtime settings to settings.json.
+        SECURITY: Never writes passwords, API keys, TOTP secrets, or bot tokens to git-tracked settings.json;
+        all credentials must live strictly in git-ignored backend/.env or environment variables.
+        """
         import json
         from pathlib import Path
         data = {
             "ENV": self.ENV,
             "OFFLINE_AUTONOMOUS_MODE": getattr(self, "OFFLINE_AUTONOMOUS_MODE", True),
-            "GEMINI_API_KEY": "" if os.getenv("GEMINI_API_KEY") else self.GEMINI_API_KEY,
-            "ANGEL_CLIENT_ID": self.ANGEL_CLIENT_ID,
-            "ANGEL_PASSWORD": self.ANGEL_PASSWORD,
-            "ANGEL_API_KEY": self.ANGEL_API_KEY,
-            "ANGEL_TOTP_KEY": self.ANGEL_TOTP_KEY,
             "ACTIVE_BROKER": self.ACTIVE_BROKER,
             "TRADING_MODE": self.TRADING_MODE,
             "DAILY_LOSS_LIMIT": getattr(self, "DAILY_LOSS_LIMIT", 1000.0),
             "MAX_POSITION_SIZE": getattr(self, "MAX_POSITION_SIZE", 10000.0),
             "MAX_OPEN_POSITIONS": getattr(self, "MAX_OPEN_POSITIONS", 1),
-            "WHATSAPP_PHONE": self.WHATSAPP_PHONE,
-            "WHATSAPP_API_KEY": self.WHATSAPP_API_KEY,
-            "TELEGRAM_BOT_TOKEN": self.TELEGRAM_BOT_TOKEN,
             "TELEGRAM_CHAT_ID": self.TELEGRAM_CHAT_ID,
-            "ANGEL_ACCOUNTS": getattr(self, "ANGEL_ACCOUNTS", [])
         }
         settings_path = Path(__file__).resolve().parent / "settings.json"
         with open(settings_path, "w") as f:

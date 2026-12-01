@@ -1,5 +1,6 @@
 
 import logging
+import time
 import redis
 import json
 from config import config
@@ -48,14 +49,14 @@ class RedisMock:
 
 class ResilientRedis:
     """
-    Wraps a real Redis client with automatic, permanent failover to RedisMock
-    if the remote Redis host (e.g., expired Upstash instance) is unreachable.
-    Non-blocking at import time so Uvicorn binds the port immediately.
+    Wraps a real Redis client with automatic cooldown failover to RedisMock
+    if the remote Redis host is temporarily unreachable, automatically retrying
+    after 60s instead of permanently abandoning Redis.
     """
     def __init__(self, url: str):
         self.url = url
         self.mock = RedisMock()
-        self._failed_over = False
+        self._retry_after_ts = 0.0
         try:
             self._client = redis.from_url(
                 url,
@@ -67,18 +68,19 @@ class ResilientRedis:
         except Exception as e:
             logger.warning(f"⚠️ Redis Config Failed: {e}. Falling back to RedisMock.")
             self._client = None
-            self._failed_over = True
+            self._retry_after_ts = float("inf")
 
     def _call(self, method_name: str, *args, **kwargs):
-        if self._failed_over or self._client is None:
+        now_ts = time.time()
+        if self._client is None or now_ts < self._retry_after_ts:
             return getattr(self.mock, method_name)(*args, **kwargs)
         try:
             return getattr(self._client, method_name)(*args, **kwargs)
         except Exception as e:
             logger.warning(
-                f"⚠️ Redis unreachable ({e}). Automatically failing over to in-memory RedisMock."
+                f"⚠️ Redis unreachable ({e}). Temporarily failing over to RedisMock for 60s."
             )
-            self._failed_over = True
+            self._retry_after_ts = now_ts + 60.0
             return getattr(self.mock, method_name)(*args, **kwargs)
 
     def get(self, key):

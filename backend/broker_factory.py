@@ -14,11 +14,11 @@ logger = logging.getLogger("BrokerFactory")
 BROKER_CACHE = {}
 
 def _get_credentials_hash(settings: dict) -> str:
-    """Creates a simple hash of credentials to detect changes."""
-    keys = ["ANGEL_API_KEY", "ANGEL_CLIENT_ID", "ANGEL_PASSWORD", "ANGEL_TOTP_KEY"]
+    """Creates a simple hash of credentials (including source_ip) to detect changes."""
+    keys = ["ANGEL_API_KEY", "ANGEL_CLIENT_ID", "ANGEL_PASSWORD", "ANGEL_TOTP_KEY", "SOURCE_IP"]
     cred_vals = [str(settings.get(k, "")) for k in keys]
     import hashlib
-    return hashlib.md5("".join(cred_vals).encode()).hexdigest()
+    return hashlib.md5("|".join(cred_vals).encode()).hexdigest()
 
 class MockAngelClient:
     def __init__(self, user_id):

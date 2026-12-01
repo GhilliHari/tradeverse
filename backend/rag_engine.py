@@ -470,6 +470,17 @@ SEED_JOURNAL = [
             "2. GEX Zero-OI Safety Bypass: GEXEngine.get_safety_gate() must check last_analysis.get('is_live') (total_ce_oi > 0) before enforcing Call/Put Wall proximity vetoes, preventing an all-zero OI fallback chain from setting call_wall to the lowest strike and falsely blocking valid breakouts."
         ),
         "metadata": {"author": "post_mortem", "rule_type": "option_chain_symbol_normalization", "priority": "critical", "date": "2026-11-26"}
+    },
+    {
+        "id": "journal_rule_20261201_real_money_p0_p1_hardening",
+        "document": (
+            "Trader Rule #30 (01-Dec-2026 Real-Money Audit Hardening) — Exchange SL Enforcement, Timezone Safety, Partial-Fill Accounting & Multi-Account Isolation:\n"
+            "1. Zero-Crash IST Position Monitor & Immediate Exchange SL: Always store timezone-aware IST timestamps (get_ist_now() / _ensure_ist()) in active_live_positions and autonomous_state so monitor_live_positions_step() never suffers a silent naive-vs-aware TypeError. Every autopilot fill must immediately place an Angel One STOPLOSS_LIMIT order, sync 1-lot Target 1 profit-locks to Exchange SL, cancel-and-reverify netqty before software exits, and never drop failed exits from tracking.\n"
+            "2. Partial-Fill & Async Execution Safety: Never default zero filledshares to full order quantity in AngelClient.orders(). SmartExecutionEngine must offload all broker SDK calls via asyncio.to_thread, return PARTIAL_FILL with true broker average_price on partial entries, and submit fallback MARKET exits strictly for remaining unfilled quantity (preventing naked short over-selling).\n"
+            "3. Thread-Safe Per-Instance Source-IP Isolation: Never mutate global requests.request for secondary-IP routing. Each AngelClient owns an isolated requests.Session with SourceIPAdapter used for ipify, SmartConnect._request, and manual LTP fallback, and includes SOURCE_IP in BrokerFactory credential hashes.\n"
+            "4. Multi-Account Liquidation, Persistent Per-Account Risk & Secret Hygiene: Emergency liquidation (/api/broker/emergency & Telegram /close_all) must fan out across all active accounts, cancel all order varieties (including STOPLOSS), and share a single persistent RiskEngine singleton. Never write secrets into settings.json or return unmasked credentials from /api/settings; enforce fail-closed auth on remote/proxied requests in LIVE mode."
+        ),
+        "metadata": {"author": "post_mortem", "rule_type": "real_money_execution_hardening", "priority": "critical", "date": "2026-12-01"}
     }
 ]
 

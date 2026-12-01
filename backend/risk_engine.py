@@ -1,3 +1,5 @@
+import os
+import json
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Dict, Optional
@@ -6,6 +8,7 @@ from kill_switch import KillSwitch
 import logging
 
 IST = ZoneInfo("Asia/Kolkata")
+RISK_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "risk_state.json")
 
 def get_ist_now() -> datetime:
     """Returns timezone-aware Indian Standard Time (IST), immune to host server clock settings."""
@@ -16,9 +19,10 @@ logger = logging.getLogger("RiskEngine")
 class RiskEngine:
     """
     Automated Risk Guardrails for Tradeverse.
-    Enforces daily loss limits, crash protection, and cool-off periods.
+    Enforces per-account & global daily loss limits, crash protection, cool-off periods,
+    and daily disk persistence so restarts/failovers never erase realized losses or trade counts.
     """
-    def __init__(self, daily_loss_limit: Optional[float] = None, max_position_size: Optional[float] = None, max_open_positions: Optional[int] = None):
+    def __init__(self, daily_loss_limit: Optional[float] = None, max_position_size: Optional[float] = None, max_open_positions: Optional[int] = None, persist: bool = True):
         from config import config
         self.daily_loss_limit = float(daily_loss_limit if daily_loss_limit is not None else getattr(config, "DAILY_LOSS_LIMIT", 1000.0))
         self.max_position_size = float(max_position_size if max_position_size is not None else getattr(config, "MAX_POSITION_SIZE", 10000.0))
@@ -27,14 +31,90 @@ class RiskEngine:
         self.current_daily_loss = 0.0
         self.trades_today_count = 0
         self.trades_today_by_account: Dict[str, int] = {}
-        self.last_reset_date = datetime.now().strftime("%Y-%m-%d")
+        self.daily_loss_by_account: Dict[str, float] = {}
+        self.daily_loss_limit_by_account: Dict[str, float] = {}
+        self.max_position_size_by_account: Dict[str, float] = {}
+        self.last_loss_time_by_account: Dict[str, datetime] = {}
+        self.circuit_breaker_by_account: Dict[str, bool] = {}
+        self.last_reset_date = get_ist_now().strftime("%Y-%m-%d")
         self.circuit_breaker_active = False
         self.kill_switch = KillSwitch()
         self.processed_trade_ids = set()
-        
-        # --- NEW: Institutional Cool-off ---
-        self.last_loss_time = None
+        self._persist_enabled = persist
+
+        # --- Institutional Cool-off ---
+        self.last_loss_time: Optional[datetime] = None
         self.cool_off_duration = timedelta(minutes=30) # 30 min cool-off after a loss
+
+        if self._persist_enabled:
+            self._load_state()
+
+    def _save_state(self):
+        if not self._persist_enabled:
+            return
+        try:
+            os.makedirs(os.path.dirname(RISK_STATE_FILE), exist_ok=True)
+            payload = {
+                "date": self.last_reset_date,
+                "current_daily_loss": round(self.current_daily_loss, 2),
+                "trades_today_count": int(self.trades_today_count),
+                "trades_today_by_account": self.trades_today_by_account,
+                "daily_loss_by_account": {k: round(float(v), 2) for k, v in self.daily_loss_by_account.items()},
+                "daily_loss_limit_by_account": {k: round(float(v), 2) for k, v in self.daily_loss_limit_by_account.items()},
+                "max_position_size_by_account": {k: round(float(v), 2) for k, v in self.max_position_size_by_account.items()},
+                "circuit_breaker_active": bool(self.circuit_breaker_active),
+                "circuit_breaker_by_account": self.circuit_breaker_by_account,
+                "last_loss_time": self.last_loss_time.isoformat() if self.last_loss_time else None,
+                "last_loss_time_by_account": {
+                    k: v.isoformat() for k, v in self.last_loss_time_by_account.items() if v
+                },
+                "processed_trade_ids": list(self.processed_trade_ids)[-200:],
+            }
+            tmp_path = f"{RISK_STATE_FILE}.tmp"
+            with open(tmp_path, "w") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, RISK_STATE_FILE)
+        except Exception as e:
+            logger.debug(f"Could not persist risk state: {e}")
+
+    def _load_state(self):
+        try:
+            if not os.path.exists(RISK_STATE_FILE):
+                return
+            with open(RISK_STATE_FILE, "r") as f:
+                data = json.load(f)
+            today_str = get_ist_now().strftime("%Y-%m-%d")
+            if data.get("date") != today_str:
+                return
+            self.current_daily_loss = float(data.get("current_daily_loss") or 0.0)
+            self.trades_today_count = int(data.get("trades_today_count") or 0)
+            self.trades_today_by_account = {str(k): int(v) for k, v in (data.get("trades_today_by_account") or {}).items()}
+            self.daily_loss_by_account = {str(k): float(v) for k, v in (data.get("daily_loss_by_account") or {}).items()}
+            self.daily_loss_limit_by_account = {str(k): float(v) for k, v in (data.get("daily_loss_limit_by_account") or {}).items()}
+            self.max_position_size_by_account = {str(k): float(v) for k, v in (data.get("max_position_size_by_account") or {}).items()}
+            self.circuit_breaker_active = bool(data.get("circuit_breaker_active", False))
+            self.circuit_breaker_by_account = {str(k): bool(v) for k, v in (data.get("circuit_breaker_by_account") or {}).items()}
+            if data.get("last_loss_time"):
+                dt = datetime.fromisoformat(data["last_loss_time"])
+                self.last_loss_time = dt if dt.tzinfo else dt.replace(tzinfo=IST)
+            for k, v in (data.get("last_loss_time_by_account") or {}).items():
+                if v:
+                    dt = datetime.fromisoformat(v)
+                    self.last_loss_time_by_account[str(k)] = dt if dt.tzinfo else dt.replace(tzinfo=IST)
+            self.processed_trade_ids = set(data.get("processed_trade_ids") or [])
+            logger.info(f"🛡️ [RiskEngine] Restored today's persisted risk state ({today_str}): loss=₹{self.current_daily_loss:.2f}, trades={self.trades_today_by_account}")
+        except Exception as e:
+            logger.debug(f"Could not restore persisted risk state: {e}")
+
+    def sync_account_capital(self, account_id: str, available_cash: float):
+        """
+        Tracks independent per-account capital caps (10% daily loss limit, floored at ₹1,000)
+        without clobbering other accounts' limits.
+        """
+        if account_id and available_cash > 0:
+            self.daily_loss_limit_by_account[account_id] = max(1000.0, round(available_cash * 0.10, 2))
+            self.max_position_size_by_account[account_id] = round(available_cash * 1.00, 2)
+            self._save_state()
 
     def sync_with_capital(self, available_cash: float):
         """
@@ -45,6 +125,13 @@ class RiskEngine:
         if available_cash > 0:
             self.daily_loss_limit = max(1000.0, round(available_cash * 0.10, 2))
             self.max_position_size = round(available_cash * 1.00, 2)
+
+    def record_trade_entry(self, account_id: Optional[str] = None):
+        """Records an executed trade count for the account and persists state."""
+        acct_key = account_id or "PRIMARY"
+        self.trades_today_by_account[acct_key] = int(self.trades_today_by_account.get(acct_key, 0)) + 1
+        self.trades_today_count = max(self.trades_today_by_account.values()) if self.trades_today_by_account else 0
+        self._save_state()
 
     def calculate_compounded_position_size(
         self,
@@ -102,17 +189,38 @@ class RiskEngine:
 
     def validate_order(self, order_details: Dict) -> Dict:
         """
-        Validates if an order complies with risk rules.
+        Validates if an order complies with risk rules (both global and per-account).
         """
+        now = get_ist_now()
+        today_str = now.strftime("%Y-%m-%d")
+        if getattr(self, "last_reset_date", None) != today_str:
+            self.current_daily_loss = 0.0
+            self.trades_today_count = 0
+            self.trades_today_by_account = {}
+            self.daily_loss_by_account = {}
+            self.circuit_breaker_by_account = {}
+            self.last_loss_time_by_account = {}
+            self.last_loss_time = None
+            self.circuit_breaker_active = False
+            self.last_reset_date = today_str
+            self._save_state()
+
+        acct_id = order_details.get("account_id")
+
         if self.circuit_breaker_active:
             return {"allowed": False, "reason": "Circuit breaker is ACTIVE. Trading halted."}
+        if acct_id and self.circuit_breaker_by_account.get(acct_id):
+            return {"allowed": False, "reason": f"Account circuit breaker ACTIVE for {acct_id}. Trading halted."}
             
         if self.kill_switch.is_active():
              return {"allowed": False, "reason": "KILL SWITCH ACTIVE. ALL TRADING STOPPED."}
 
-        # Check Cool-off Period
-        if self.last_loss_time:
-            time_since_loss = datetime.now() - self.last_loss_time
+        # Check Cool-off Period (per-account if account_id provided, else global)
+        eff_last_loss = self.last_loss_time_by_account.get(acct_id) if acct_id else self.last_loss_time
+        if eff_last_loss:
+            if eff_last_loss.tzinfo is None:
+                eff_last_loss = eff_last_loss.replace(tzinfo=IST)
+            time_since_loss = now - eff_last_loss
             if time_since_loss < self.cool_off_duration:
                 remaining = self.cool_off_duration - time_since_loss
                 mins = int(remaining.total_seconds() // 60)
@@ -121,19 +229,16 @@ class RiskEngine:
                     "reason": f"COOL-OFF ACTIVE: Revenge trade protection in effect. Re-locks in {mins}m."
                 }
 
+        # Check Daily Loss Limit (per-account + global)
+        if acct_id:
+            acct_loss = float(self.daily_loss_by_account.get(acct_id, 0.0))
+            acct_limit = float(self.daily_loss_limit_by_account.get(acct_id) or self.daily_loss_limit)
+            if acct_loss >= acct_limit:
+                return {"allowed": False, "reason": f"Daily loss limit reached for account {acct_id} (₹{acct_loss:.2f} >= ₹{acct_limit:.2f})."}
         if self.current_daily_loss >= self.daily_loss_limit:
             return {"allowed": False, "reason": "Daily loss limit reached."}
 
-        # --- NEW: Prime Intraday Entry Window & EOD Theta-Crush Block ---
-        now = get_ist_now()
-        today_str = now.strftime("%Y-%m-%d")
-        if getattr(self, "last_reset_date", None) != today_str:
-            self.current_daily_loss = 0.0
-            self.trades_today_count = 0
-            self.trades_today_by_account = {}
-            self.circuit_breaker_active = False
-            self.last_reset_date = today_str
-
+        # --- Prime Intraday Entry Window & EOD Theta-Crush Block ---
         if not order_details.get("is_exit"):
             if now.hour == 9 and now.minute < 20:
                 return {"allowed": False, "reason": "OPENING SPREAD GUARD: Waiting for 09:15-09:20 IST first 5m opening bar & option bid-ask spreads to normalize."}
@@ -160,7 +265,6 @@ class RiskEngine:
                         "allowed": False, 
                         "reason": "MIDDAY LUNCH-LULL LOCKOUT (11:30 - 13:15 IST): Institutional volume dry-up window. Preserving buying power for 13:15 European Open & Power-Hour gamma expansion."
                     }
-            acct_id = order_details.get("account_id")
             if acct_id:
                 acct_trades = int(getattr(self, "trades_today_by_account", {}).get(acct_id, 0))
             else:
@@ -188,34 +292,52 @@ class RiskEngine:
 
         return {"allowed": True, "reason": "Safe to proceed."}
 
-    def update_pnl(self, realized_pnl: float, trade_id: Optional[str] = None):
+    def update_pnl(self, realized_pnl: float, trade_id: Optional[str] = None, account_id: Optional[str] = None):
         """
-        Updates the daily PnL and checks if the loss limit is breached.
-        Also triggers a cool-off period if a significant loss occurs.
+        Updates the daily PnL (per-account and global), checks loss limits, and persists state.
         """
         if trade_id:
             if trade_id in self.processed_trade_ids:
                 return
             self.processed_trade_ids.add(trade_id)
+
+        now = get_ist_now()
         if realized_pnl < 0:
             loss_amt = abs(realized_pnl)
             self.current_daily_loss += loss_amt
+            if account_id:
+                self.daily_loss_by_account[account_id] = float(self.daily_loss_by_account.get(account_id, 0.0)) + loss_amt
             
-            # Trigger Cool-off if loss > 1% of max position (significant trade loss)
-            if loss_amt > (self.max_position_size * 0.01):
-                self.last_loss_time = datetime.now()
-                logger.warning(f"❄️ COOL-OFF TRIGGERED: Post-loss tilt protection active for 30m.")
-                notifier.notify_sync(f"❄️ *COOL-OFF*: Post-loss protection active. New entries paused for 30m.")
+            # Trigger Cool-off if loss > 1% of account/global max position
+            ref_pos_cap = float(self.max_position_size_by_account.get(account_id, self.max_position_size)) if account_id else self.max_position_size
+            if loss_amt > (ref_pos_cap * 0.01):
+                self.last_loss_time = now
+                if account_id:
+                    self.last_loss_time_by_account[account_id] = now
+                logger.warning(f"❄️ COOL-OFF TRIGGERED ({account_id or 'GLOBAL'}): Post-loss tilt protection active for 30m.")
+                notifier.notify_sync(f"❄️ *COOL-OFF* (`{account_id or 'GLOBAL'}`): Post-loss protection active. New entries paused for 30m.")
+
+        if account_id:
+            acct_loss = float(self.daily_loss_by_account.get(account_id, 0.0))
+            acct_limit = float(self.daily_loss_limit_by_account.get(account_id) or self.daily_loss_limit)
+            if acct_loss >= acct_limit:
+                self.circuit_breaker_by_account[account_id] = True
+                notifier.notify_sync(f"🚫 *RISK BREACH ({account_id})*: Account Daily Loss Limit Reached (₹{acct_loss:.2f} / ₹{acct_limit:.2f}). Account Halted.")
 
         if self.current_daily_loss >= self.daily_loss_limit:
             self.circuit_breaker_active = True
             notifier.notify_sync(f"🚫 *RISK BREACH*: Daily Loss Limit Reached (₹{self.current_daily_loss:.2f}). Trading Halted.")
+
+        self._save_state()
 
     def trigger_circuit_breaker(self, active: bool = True, reason: str = "Manual/System Trigger"):
         """
         Manually or automatically triggers/resets the circuit breaker.
         """
         self.circuit_breaker_active = active
+        if not active:
+            self.circuit_breaker_by_account = {}
+        self._save_state()
         status = "HALTED" if active else "ACTIVE"
         notifier.notify_sync(f"⚡ *CIRCUIT BREAKER*: {status}\nReason: {reason}")
         return {"status": status, "reason": reason}
@@ -224,18 +346,25 @@ class RiskEngine:
         """
         Returns the current status of the risk engine.
         """
+        now = get_ist_now()
         cool_off_active = False
         remaining_str = "0m"
         if self.last_loss_time:
-            time_since = datetime.now() - self.last_loss_time
+            ref_loss = self.last_loss_time if self.last_loss_time.tzinfo else self.last_loss_time.replace(tzinfo=IST)
+            time_since = now - ref_loss
             if time_since < self.cool_off_duration:
                 cool_off_active = True
                 remaining = self.cool_off_duration - time_since
                 remaining_str = f"{int(remaining.total_seconds() // 60)}m"
 
+        remaining_loss = max(0.0, round(self.daily_loss_limit - self.current_daily_loss, 2))
         return {
             "daily_loss_limit": self.daily_loss_limit,
-            "current_daily_loss": self.current_daily_loss,
+            "current_daily_loss": round(self.current_daily_loss, 2),
+            "remaining_loss_allowance": remaining_loss,
+            "daily_loss_by_account": {k: round(v, 2) for k, v in self.daily_loss_by_account.items()},
+            "daily_loss_limit_by_account": {k: round(v, 2) for k, v in self.daily_loss_limit_by_account.items()},
+            "trades_today_by_account": dict(self.trades_today_by_account),
             "circuit_breaker_status": "HALTED" if self.circuit_breaker_active else "NOMINAL",
             "max_position_size": self.max_position_size,
             "max_open_positions": self.max_open_positions,

@@ -13,6 +13,15 @@ import time
 import logging
 from typing import Dict, List, Optional, Any
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+def _ist_now() -> datetime:
+    return datetime.now(IST)
+
+def _round_tick(price: float, tick: float = 0.05) -> float:
+    return round(round(float(price) / tick) * tick, 2)
 
 logger = logging.getLogger("SmartExecutionEngine")
 
@@ -49,6 +58,15 @@ class SmartExecutionEngine:
         chase_steps = int(order_request.get("chase_steps", 3))
         step_wait_sec = float(order_request.get("step_wait_sec", 1.5))
         mode = order_request.get("mode", "SMART_LIMIT_CHASE")
+        is_exit = bool(order_request.get("is_exit", False))
+        exit_urgency = str(order_request.get("exit_urgency", "NORMAL")).upper()
+        is_emergency = is_exit and exit_urgency == "EMERGENCY"
+
+        if is_emergency:
+            # Fast-path for Stop-Loss / EOD square-off: aggressive crossing limit order
+            max_slippage_pct = max(max_slippage_pct, 0.015)  # Allow up to 1.5% slippage on emergency risk cuts
+            chase_steps = 2
+            step_wait_sec = 0.6
 
         # 1. Fetch current market price & check broker type
         is_mock = self._is_mock_broker(active_broker)
@@ -70,10 +88,9 @@ class SmartExecutionEngine:
             ref_price = 100.0  # Mock broker fallback only
 
         max_slippage_pts = max(1.0, round(ref_price * max_slippage_pct, 2))
-        worst_acceptable_price = round(
-            ref_price + max_slippage_pts if tx_type == "BUY" else ref_price - max_slippage_pts,
-            1
-        )
+        worst_acceptable_price = max(0.05, _round_tick(
+            ref_price + max_slippage_pts if tx_type == "BUY" else ref_price - max_slippage_pts
+        ))
 
         logger.info(
             f"⚡ [SmartExec] Starting {mode} for {tradingsymbol} ({tx_type} x {quantity}). "
@@ -96,7 +113,7 @@ class SmartExecutionEngine:
                 quote_key = f"{exchange}:{tradingsymbol}" if ":" not in tradingsymbol else tradingsymbol
                 quote_data = None
                 if hasattr(active_broker, "quote"):
-                    quote_data = active_broker.quote(quote_key)
+                    quote_data = await asyncio.to_thread(active_broker.quote, quote_key)
                 if isinstance(quote_data, dict):
                     q_inner = quote_data.get(quote_key, {})
                     depth = q_inner.get("depth", {})
@@ -117,20 +134,25 @@ class SmartExecutionEngine:
                 logger.debug(f"Pre-flight spread check skipped: {spread_e}")
 
         # 3. Live Execution: Step 1 Initial Limit Placement
-        initial_offset = round(ref_price * 0.001, 1)  # 0.1% passive buffer
-        current_limit_price = round(
-            (ref_price - initial_offset) if tx_type == "BUY" else (ref_price + initial_offset),
-            1
-        )
-        current_limit_price = max(0.5, current_limit_price)
+        if is_emergency:
+            # Peg directly to worst acceptable price (aggressive crossing limit) to execute instantaneously
+            current_limit_price = worst_acceptable_price
+        else:
+            initial_offset = _round_tick(ref_price * 0.001)  # 0.1% passive buffer
+            current_limit_price = _round_tick(
+                (ref_price - initial_offset) if tx_type == "BUY" else (ref_price + initial_offset)
+            )
+        current_limit_price = max(0.05, current_limit_price)
 
         placed_order_id = None
         fill_price = None
+        filled_qty = 0
         status = "OPEN"
         attempts_taken = 0
 
         try:
-            placed_order_id = active_broker.place_order(
+            placed_order_id = await asyncio.to_thread(
+                active_broker.place_order,
                 variety="NORMAL",
                 exchange=exchange,
                 tradingsymbol=tradingsymbol,
@@ -151,9 +173,14 @@ class SmartExecutionEngine:
 
                 order_status_info = await self._check_order_status(active_broker, placed_order_id)
                 status = order_status_info.get("status", "OPEN").upper()
+                filled_qty = int(order_status_info.get("filled_quantity") or 0)
+                if float(order_status_info.get("average_price") or 0.0) > 0:
+                    fill_price = float(order_status_info["average_price"])
 
-                if status in ["COMPLETE", "FILLED"]:
-                    fill_price = float(order_status_info.get("average_price") or current_limit_price)
+                if status in ["COMPLETE", "FILLED"] or filled_qty >= quantity:
+                    status = "COMPLETE"
+                    filled_qty = max(filled_qty, quantity)
+                    fill_price = float(order_status_info.get("average_price") or fill_price or current_limit_price)
                     logger.info(f"✅ [SmartExec] Order {placed_order_id} FILLED at ₹{fill_price:.2f} (Step {step + 1})")
                     break
 
@@ -164,11 +191,12 @@ class SmartExecutionEngine:
                 if step < chase_steps - 1 and mode == "SMART_LIMIT_CHASE":
                     nudge_fraction = (step + 1) / chase_steps
                     if tx_type == "BUY":
-                        new_price = round(ref_price + (max_slippage_pts * nudge_fraction), 1)
+                        new_price = _round_tick(ref_price + (max_slippage_pts * nudge_fraction))
                         new_price = min(new_price, worst_acceptable_price)
                     else:
-                        new_price = round(ref_price - (max_slippage_pts * nudge_fraction), 1)
+                        new_price = _round_tick(ref_price - (max_slippage_pts * nudge_fraction))
                         new_price = max(new_price, worst_acceptable_price)
+                    new_price = max(0.05, new_price)
 
                     if new_price != current_limit_price:
                         logger.info(
@@ -191,13 +219,83 @@ class SmartExecutionEngine:
             if status not in ["COMPLETE", "FILLED"]:
                 final_check = await self._check_order_status(active_broker, placed_order_id)
                 status = final_check.get("status", "OPEN").upper()
-                if status in ["COMPLETE", "FILLED"]:
-                    fill_price = float(final_check.get("average_price") or current_limit_price)
+                filled_qty = int(final_check.get("filled_quantity") or filled_qty or 0)
+                if float(final_check.get("average_price") or 0.0) > 0:
+                    fill_price = float(final_check["average_price"])
+                if status in ["COMPLETE", "FILLED"] or filled_qty >= quantity:
+                    status = "COMPLETE"
+                    filled_qty = max(filled_qty, quantity)
+                    fill_price = float(final_check.get("average_price") or fill_price or current_limit_price)
 
             if status not in ["COMPLETE", "FILLED"]:
-                logger.warning(f"🛑 [SmartExec] Order {placed_order_id} unfilled after {chase_steps} steps. Cancelling.")
-                await self._cancel_order_safe(active_broker, placed_order_id)
-                status = "CANCELLED_SLIPPAGE_PROTECTED"
+                if status not in ["REJECTED", "CANCELLED"]:
+                    logger.warning(f"🛑 [SmartExec] Order {placed_order_id} unfilled after {chase_steps} steps (filled={filled_qty}/{quantity}). Cancelling remainder.")
+                    await self._cancel_order_safe(active_broker, placed_order_id)
+                    # Wait briefly and re-verify exact filled shares after cancel so we never double-sell or drop partial fills
+                    await asyncio.sleep(0.35)
+                    post_cancel = await self._check_order_status(active_broker, placed_order_id)
+                    pc_status = post_cancel.get("status", status).upper()
+                    filled_qty = max(filled_qty, int(post_cancel.get("filled_quantity") or 0))
+                    pc_avg = float(post_cancel.get("average_price") or 0.0)
+                    if pc_avg > 0:
+                        fill_price = pc_avg
+                    if pc_status in ["COMPLETE", "FILLED"] or filled_qty >= quantity:
+                        status = "COMPLETE"
+                        filled_qty = quantity
+                        fill_price = fill_price or current_limit_price
+
+            if status not in ["COMPLETE", "FILLED"]:
+                remaining_qty = max(0, quantity - filled_qty)
+                if is_exit and remaining_qty > 0:
+                    # Emergency Exit Fallback: Place MARKET order strictly for remaining_qty (never double-sell!)
+                    logger.warning(
+                        f"🚨 [SmartExec] Placing emergency fallback MARKET exit for {tradingsymbol} "
+                        f"remaining_qty={remaining_qty} (already_filled={filled_qty}/{quantity})"
+                    )
+                    try:
+                        fallback_id = await asyncio.to_thread(
+                            active_broker.place_order,
+                            variety="NORMAL",
+                            exchange=exchange,
+                            tradingsymbol=tradingsymbol,
+                            transaction_type=tx_type,
+                            quantity=remaining_qty,
+                            product=product,
+                            order_type="MARKET",
+                            price=0
+                        )
+                        if not fallback_id or str(fallback_id) == "None":
+                            raise RuntimeError("Fallback MARKET exit returned empty order_id")
+                        await asyncio.sleep(0.8)
+                        fb_status_info = await self._check_order_status(active_broker, fallback_id)
+                        fb_status = fb_status_info.get("status", "UNKNOWN").upper()
+                        fb_filled = int(fb_status_info.get("filled_quantity") or 0)
+                        fb_avg = float(fb_status_info.get("average_price") or 0.0)
+                        if fb_status in ["COMPLETE", "FILLED"] or fb_filled >= remaining_qty:
+                            fb_filled = max(fb_filled, remaining_qty)
+                            fb_price = fb_avg if fb_avg > 0 else ref_price
+                            if filled_qty > 0 and fill_price:
+                                fill_price = ((fill_price * filled_qty) + (fb_price * fb_filled)) / float(filled_qty + fb_filled)
+                            else:
+                                fill_price = fb_price
+                            filled_qty += fb_filled
+                            status = "COMPLETE"
+                            placed_order_id = fallback_id
+                            logger.info(f"✅ [SmartExec] Emergency fallback MARKET exit FILLED: ID {fallback_id} @ ₹{fill_price:.2f} (Total Qty: {filled_qty})")
+                        else:
+                            logger.error(f"❌ [SmartExec] Emergency fallback MARKET exit NOT confirmed complete: ID {fallback_id}, status={fb_status}, reason={fb_status_info.get('reason')}")
+                            status = "FALLBACK_FAILED"
+                            placed_order_id = fallback_id
+                    except Exception as fb_err:
+                        logger.error(f"❌ [SmartExec] Emergency fallback exit error: {fb_err}")
+                        status = "FALLBACK_FAILED"
+                elif not is_exit and filled_qty > 0:
+                    # Partial entry fill: MUST surface as PARTIAL_FILL so caller registers position & Exchange SL!
+                    status = "PARTIAL_FILL"
+                    fill_price = fill_price or current_limit_price
+                    logger.warning(f"⚠️ [SmartExec] Entry order {placed_order_id} PARTIALLY FILLED ({filled_qty}/{quantity}) @ ₹{fill_price:.2f}")
+                else:
+                    status = "CANCELLED_SLIPPAGE_PROTECTED"
 
         except Exception as e:
             logger.error(f"❌ [SmartExec] Execution Error: {e}")
@@ -207,13 +305,16 @@ class SmartExecutionEngine:
                 "status": "ERROR",
                 "error": str(e),
                 "tradingsymbol": tradingsymbol,
-                "quantity": quantity
+                "quantity": quantity,
+                "filled_quantity": filled_qty,
             }
 
         elapsed_ms = round((time.time() - start_time) * 1000, 1)
+        is_filled_any = status in ["COMPLETE", "FILLED", "PARTIAL_FILL"]
+        effective_qty = filled_qty if is_filled_any and filled_qty > 0 else quantity
         actual_fill = fill_price or current_limit_price
         slippage_pts = round(actual_fill - ref_price, 2) if tx_type == "BUY" else round(ref_price - actual_fill, 2)
-        slippage_inr = round(slippage_pts * quantity, 2)
+        slippage_inr = round(slippage_pts * effective_qty, 2)
         slippage_pct = round((slippage_pts / ref_price) * 100.0, 3) if ref_price > 0 else 0.0
 
         telemetry = {
@@ -222,35 +323,38 @@ class SmartExecutionEngine:
             "tradingsymbol": tradingsymbol,
             "transaction_type": tx_type,
             "quantity": quantity,
+            "filled_quantity": filled_qty if is_filled_any else 0,
             "reference_price": round(ref_price, 2),
-            "executed_price": round(actual_fill, 2) if status in ["COMPLETE", "FILLED"] else None,
-            "slippage_pts": slippage_pts if status in ["COMPLETE", "FILLED"] else 0.0,
-            "slippage_inr": slippage_inr if status in ["COMPLETE", "FILLED"] else 0.0,
-            "slippage_pct": slippage_pct if status in ["COMPLETE", "FILLED"] else 0.0,
+            "executed_price": round(actual_fill, 2) if is_filled_any else None,
+            "slippage_pts": slippage_pts if is_filled_any else 0.0,
+            "slippage_inr": slippage_inr if is_filled_any else 0.0,
+            "slippage_pct": slippage_pct if is_filled_any else 0.0,
             "worst_acceptable_price": worst_acceptable_price,
             "chase_attempts": attempts_taken,
             "latency_ms": elapsed_ms,
             "user_id": user_id,
-            "timestamp": datetime.now().isoformat()
+            "timestamp": _ist_now().isoformat()
         }
 
         self.execution_audit_log.append(telemetry)
         if len(self.execution_audit_log) > 500:
             self.execution_audit_log = self.execution_audit_log[-500:]
 
-        if self.notifier and status in ["COMPLETE", "FILLED"]:
+        if self.notifier and is_filled_any:
             try:
                 emoji = "🟢 *LIVE BUY ORDER FILLED*" if tx_type == "BUY" else "🔴 *LIVE SELL / EXIT ORDER FILLED*"
+                if status == "PARTIAL_FILL":
+                    emoji = f"⚠️ *PARTIAL FILL ({effective_qty}/{quantity})*"
                 msg = (
                     f"{emoji}\n"
                     f"• *Contract*: `{exchange}:{tradingsymbol}`\n"
-                    f"• *Action*: `{tx_type} {quantity} Qty`\n"
+                    f"• *Action*: `{tx_type} {effective_qty} Qty`\n"
                     f"• *Fill Price*: `₹{actual_fill:,.2f}` (Ref: `₹{ref_price:,.2f}`)\n"
-                    f"• *Order Value*: `₹{actual_fill * quantity:,.2f}`\n"
+                    f"• *Order Value*: `₹{actual_fill * effective_qty:,.2f}`\n"
                     f"• *Order ID*: `{placed_order_id}`\n"
                     f"• *Slippage*: `{slippage_pts:+.2f} pts (₹{slippage_inr:+.2f})`"
                 )
-                self.notifier.notify_sync(msg)
+                await asyncio.to_thread(self.notifier.notify_sync, msg)
             except Exception as ne:
                 logger.debug(f"Notifier error in SmartExecutionEngine: {ne}")
 
@@ -322,14 +426,14 @@ class SmartExecutionEngine:
             "failed_legs": failed_legs,
             "total_slippage_inr": round(total_slippage_inr, 2),
             "total_latency_ms": total_elapsed,
-            "timestamp": datetime.now().isoformat()
+            "timestamp": _ist_now().isoformat()
         }
 
     async def _fetch_live_ltp(self, broker, exchange: str, tradingsymbol: str) -> float:
         try:
             if hasattr(broker, "ltp"):
                 key = f"{exchange}:{tradingsymbol}" if ":" not in tradingsymbol else tradingsymbol
-                res = broker.ltp(key)
+                res = await asyncio.to_thread(broker.ltp, key)
                 if isinstance(res, dict):
                     data = res.get(key) or res.get(tradingsymbol)
                     if isinstance(data, dict):
@@ -342,25 +446,32 @@ class SmartExecutionEngine:
     async def _check_order_status(self, broker, order_id: str) -> Dict[str, Any]:
         try:
             if hasattr(broker, "orders"):
-                orders = broker.orders()
+                orders = await asyncio.to_thread(broker.orders)
                 if isinstance(orders, list):
                     for o in orders:
                         if str(o.get("order_id")) == str(order_id) or str(o.get("orderid")) == str(order_id):
+                            raw_filled = o.get("filled_quantity")
+                            if raw_filled is None:
+                                raw_filled = o.get("filledshares")
+                            try:
+                                filled_int = int(float(raw_filled or 0))
+                            except (ValueError, TypeError):
+                                filled_int = 0
                             return {
                                 "status": o.get("status") or o.get("orderstatus") or "OPEN",
-                                "average_price": o.get("average_price") or o.get("averageprice") or 0.0,
-                                "filled_quantity": o.get("filled_quantity") or o.get("filledshares") or 0,
+                                "average_price": float(o.get("average_price") or o.get("averageprice") or 0.0),
+                                "filled_quantity": filled_int,
                                 "reason": o.get("text") or o.get("status_message") or ""
                             }
-            return {"status": "OPEN", "average_price": 0.0}
+            return {"status": "OPEN", "average_price": 0.0, "filled_quantity": 0}
         except Exception as e:
             logger.warning(f"Error checking order status {order_id}: {e}")
-            return {"status": "OPEN", "average_price": 0.0}
+            return {"status": "OPEN", "average_price": 0.0, "filled_quantity": 0}
 
     async def _modify_order_safe(self, broker, order_id: str, **kwargs):
         try:
             if hasattr(broker, "modify_order"):
-                broker.modify_order(order_id=order_id, **kwargs)
+                await asyncio.to_thread(broker.modify_order, order_id=order_id, **kwargs)
             elif hasattr(broker, "smart_api") and hasattr(broker.smart_api, "modifyOrder"):
                 params = {
                     "variety": "NORMAL",
@@ -374,16 +485,16 @@ class SmartExecutionEngine:
                     "symboltoken": kwargs.get("symboltoken", ""),
                     "exchange": kwargs.get("exchange", "NFO")
                 }
-                broker.smart_api.modifyOrder(params)
+                await asyncio.to_thread(broker.smart_api.modifyOrder, params)
         except Exception as e:
             logger.warning(f"Modify order {order_id} failed: {e}")
 
     async def _cancel_order_safe(self, broker, order_id: str):
         try:
             if hasattr(broker, "cancel_order"):
-                broker.cancel_order(order_id)
+                await asyncio.to_thread(broker.cancel_order, order_id)
             elif hasattr(broker, "smart_api") and hasattr(broker.smart_api, "cancelOrder"):
-                broker.smart_api.cancelOrder(str(order_id), "NORMAL")
+                await asyncio.to_thread(broker.smart_api.cancelOrder, str(order_id), "NORMAL")
         except Exception as e:
             logger.warning(f"Cancel order {order_id} failed: {e}")
 
@@ -426,6 +537,7 @@ class SmartExecutionEngine:
             "tradingsymbol": tradingsymbol,
             "transaction_type": tx_type,
             "quantity": quantity,
+            "filled_quantity": quantity,
             "reference_price": round(ref_price, 2),
             "executed_price": fill_price,
             "slippage_pts": slippage_pts,
@@ -435,7 +547,7 @@ class SmartExecutionEngine:
             "chase_attempts": 1,
             "latency_ms": elapsed_ms,
             "user_id": user_id,
-            "timestamp": datetime.now().isoformat()
+            "timestamp": _ist_now().isoformat()
         }
         self.execution_audit_log.append(telemetry)
         return telemetry

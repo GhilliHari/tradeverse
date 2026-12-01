@@ -68,3 +68,6 @@ htmlcov/
 backend/.env
 .vercel
 .env*
+backend/data/risk_state.json
+backend/kill_switch.lock
+kill_switch.lock

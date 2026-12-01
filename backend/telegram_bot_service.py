@@ -3,31 +3,43 @@ import logging
 import httpx
 import json
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from config import config
 from kill_switch import KillSwitch
-from risk_engine import RiskEngine
+
+IST = ZoneInfo("Asia/Kolkata")
+# Prevent httpx INFO logs from leaking Telegram Bot Token URLs into backend.log
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger("TelegramBotService")
 
 class TelegramBotService:
     """
     Two-Way Interactive Telegram Command Bot for Tradeverse.
-    Allows real-time mobile command execution:
-      - /status   : Live system health, broker connectivity, and market regime
-      - /pnl      : Today's realized PnL, trade count, and ROI
-      - /bias     : Daily strategist recommendation & 9-engine CORTEX conviction
-      - /positions: Active option positions with target & trailing SL
-      - /close_all: Instantly square off all open trades
-      - /kill     : Engage emergency Kill Switch
-      - /resume   : Disengage Kill Switch and resume operations
-      - /help     : Command reference
+    Shares the live RiskEngine singleton from main.py and fans out /funds, /positions, /pnl,
+    and /close_all across ALL active copy-trading Angel One accounts.
     """
     def __init__(self):
         self.kill_switch = KillSwitch()
-        self.risk_engine = RiskEngine()
+        self._fallback_risk_engine = None
         self._running = False
         self._last_update_id = 0
         self._task = None
+
+    @property
+    def risk_engine(self):
+        """Returns main.py's shared live RiskEngine singleton so /kill, /resume, /status, /pnl stay in sync."""
+        try:
+            import main as main_mod
+            if getattr(main_mod, "risk_engine", None) is not None:
+                return main_mod.risk_engine
+        except Exception:
+            pass
+        if self._fallback_risk_engine is None:
+            from risk_engine import RiskEngine
+            self._fallback_risk_engine = RiskEngine()
+        return self._fallback_risk_engine
 
     @property
     def bot_token(self):
@@ -196,34 +208,41 @@ class TelegramBotService:
         await self._send_message(chat_id, msg)
 
     async def _cmd_status(self, chat_id: str):
-        from broker_factory import get_broker_client
+        from broker_factory import get_all_active_broker_clients
         is_kill = self.kill_switch.is_active()
         risk_stat = self.risk_engine.get_risk_status()
-        client_id = config.ANGEL_CLIENT_ID or "AACB779182"
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S IST")
+        now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
-        broker = await asyncio.to_thread(get_broker_client, config.OWNER_EMAIL)
-        is_conn = False
-        avail_cash = 0.0
-        if broker and hasattr(broker, "is_connected") and "Mock" not in broker.__class__.__name__:
-            is_conn = await asyncio.to_thread(broker.is_connected)
-            if is_conn and hasattr(broker, "get_funds"):
-                f_res = await asyncio.to_thread(broker.get_funds)
-                avail_cash = float((f_res or {}).get("availablecash") or 0.0)
+        active_clients = await asyncio.to_thread(get_all_active_broker_clients)
+        acct_lines = []
+        total_cash = 0.0
+        any_conn = False
+        for acct_id, broker, acct_dict in active_clients:
+            is_conn = False
+            cash = 0.0
+            if broker and hasattr(broker, "is_connected") and "Mock" not in broker.__class__.__name__:
+                is_conn = await asyncio.to_thread(broker.is_connected)
+                if is_conn and hasattr(broker, "get_funds"):
+                    f_res = await asyncio.to_thread(broker.get_funds)
+                    cash = float((f_res or {}).get("availablecash") or 0.0)
+            any_conn = any_conn or is_conn
+            total_cash += cash
+            icon = "🟢" if is_conn else "🔴"
+            acct_lines.append(f"  {icon} *{acct_dict.get('name', acct_id)}* (`{acct_id}`): ₹{cash:,.2f}")
 
         status_emoji = "🔴 HALTED" if is_kill or risk_stat['circuit_breaker_status'] != "NOMINAL" else "🟢 NOMINAL"
-        conn_str = "🟢 LIVE & CONNECTED" if is_conn else "🟡 RECONNECTING / STANDBY"
+        conn_str = "🟢 LIVE & CONNECTED" if any_conn else "🟡 RECONNECTING / STANDBY"
 
         msg = (
             f"📊 *TRADEVERSE 24/7 CLOUD STATUS*\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• *Broker*: Angel One SmartAPI (`{client_id}`)\n"
+            f"• *Broker*: Angel One SmartAPI ({len(active_clients)} accounts)\n"
             f"• *Session*: {conn_str}\n"
-            f"• *Available Cash*: *₹{avail_cash:,.2f}*\n"
+            + "\n".join(acct_lines) + "\n"
+            f"• *Total Cash*: *₹{total_cash:,.2f}*\n"
             f"• *System Health*: {status_emoji}\n"
             f"• *Kill Switch*: {'🔴 ACTIVE' if is_kill else '🟢 DISENGAGED'}\n"
-            f"• *Trading Mode*: `{config.TRADING_MODE}` / `{config.ENV}` (iMac Offline Ready)\n"
-            f"• *Max Position Cap*: ₹{config.MAX_POSITION_SIZE:,.0f}\n"
+            f"• *Trading Mode*: `{config.TRADING_MODE}` / `{config.ENV}`\n"
             f"• *Daily Loss Cap*: ₹{risk_stat['daily_loss_limit']:,.2f}\n"
             f"• *Current Daily Loss*: ₹{risk_stat['current_daily_loss']:,.2f}\n"
             f"• *Timestamp*: `{now_str}`\n"
@@ -233,44 +252,55 @@ class TelegramBotService:
 
     async def _cmd_funds(self, chat_id: str):
         try:
-            from broker_factory import get_broker_client
-            broker = await asyncio.to_thread(get_broker_client, config.OWNER_EMAIL)
-            funds = await asyncio.to_thread(broker.get_funds) if hasattr(broker, "get_funds") else {}
-            avail = float(funds.get("availablecash") or 0.0)
-            net = float(funds.get("net") or 0.0)
-            utilised = float(funds.get("utiliseddebits") or 0.0)
-            msg = (
-                f"🏦 *ANGEL ONE LIVE RMS FUNDS*\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• *Available Cash*: `*₹{avail:,.2f}*`\n"
-                f"• *Net Margin*: `₹{net:,.2f}`\n"
-                f"• *Utilised Margin*: `₹{utilised:,.2f}`\n"
-                f"• *Max Position Limit*: `₹{config.MAX_POSITION_SIZE:,.0f}`\n"
-                f"• *Daily Loss Limit*: `₹{config.DAILY_LOSS_LIMIT:,.0f}`\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━"
-            )
-            await self._send_message(chat_id, msg)
+            from broker_factory import get_all_active_broker_clients
+            active_clients = await asyncio.to_thread(get_all_active_broker_clients)
+            lines = ["🏦 *ANGEL ONE LIVE RMS FUNDS (ALL ACCOUNTS)*\n━━━━━━━━━━━━━━━━━━━━━━━━"]
+            total_avail = 0.0
+            total_utilised = 0.0
+            for acct_id, broker, acct_dict in active_clients:
+                funds = await asyncio.to_thread(broker.get_funds) if hasattr(broker, "get_funds") else {}
+                avail = float(funds.get("availablecash") or 0.0)
+                utilised = float(funds.get("utiliseddebits") or 0.0)
+                total_avail += avail
+                total_utilised += utilised
+                lines.append(f"• *{acct_dict.get('name', acct_id)}* (`{acct_id}`): *₹{avail:,.2f}* (Used: ₹{utilised:,.2f})")
+            lines.append(f"• *Combined Available Cash*: `*₹{total_avail:,.2f}*`")
+            lines.append(f"• *Combined Utilised*: `₹{total_utilised:,.2f}`")
+            lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+            await self._send_message(chat_id, "\n".join(lines))
         except Exception as e:
             await self._send_message(chat_id, f"❌ Error fetching Angel One funds: {e}")
 
     async def _cmd_pnl(self, chat_id: str):
         try:
-            from broker_factory import get_broker_client
-            broker = await asyncio.to_thread(get_broker_client, config.OWNER_EMAIL)
-            positions = await asyncio.to_thread(broker.positions) if hasattr(broker, "positions") else []
-            total_pnl = sum(float(p.get("pnl") or 0.0) for p in (positions or []))
-            realised = sum(float(p.get("realised") or 0.0) for p in (positions or []))
-            unrealised = sum(float(p.get("unrealised") or 0.0) for p in (positions or []))
-            open_cnt = sum(1 for p in (positions or []) if int(p.get("netqty", 0) or 0) != 0)
+            from broker_factory import get_all_active_broker_clients
+            active_clients = await asyncio.to_thread(get_all_active_broker_clients)
+            total_pnl = 0.0
+            realised = 0.0
+            unrealised = 0.0
+            open_cnt = 0
+            acct_lines = []
+            for acct_id, broker, acct_dict in active_clients:
+                positions = await asyncio.to_thread(broker.positions) if hasattr(broker, "positions") else []
+                a_pnl = sum(float(p.get("pnl") or 0.0) for p in (positions or []))
+                a_real = sum(float(p.get("realised") or 0.0) for p in (positions or []))
+                a_unr = sum(float(p.get("unrealised") or 0.0) for p in (positions or []))
+                a_open = sum(1 for p in (positions or []) if int(p.get("netqty", 0) or 0) != 0)
+                total_pnl += a_pnl
+                realised += a_real
+                unrealised += a_unr
+                open_cnt += a_open
+                acct_lines.append(f"  • *{acct_dict.get('name', acct_id)}*: `₹{a_pnl:+,.2f}` ({a_open} open)")
             risk_stat = self.risk_engine.get_risk_status()
 
             msg = (
                 f"💰 *LIVE ANGEL ONE P&L SUMMARY*\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• *Total Broker P&L*: `₹{total_pnl:+,.2f}`\n"
+                + "\n".join(acct_lines) + "\n"
+                f"• *Combined Broker P&L*: `₹{total_pnl:+,.2f}`\n"
                 f"• *Realized P&L*: `₹{realised:+,.2f}`\n"
                 f"• *Unrealized P&L*: `₹{unrealised:+,.2f}`\n"
-                f"• *Open Positions*: `{open_cnt}` / `{config.MAX_OPEN_POSITIONS}`\n"
+                f"• *Open Positions*: `{open_cnt}`\n"
                 f"• *Remaining Loss Allowance*: `₹{risk_stat.get('remaining_loss_allowance', 0.0):,.2f}`\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━"
             )
@@ -305,29 +335,32 @@ class TelegramBotService:
 
     async def _cmd_positions(self, chat_id: str):
         try:
-            from broker_factory import get_broker_client
-            broker = await asyncio.to_thread(get_broker_client, config.OWNER_EMAIL)
-            positions = await asyncio.to_thread(broker.positions) if hasattr(broker, "positions") else []
-            open_pos = [p for p in (positions or []) if int(p.get("netqty", 0) or 0) != 0]
+            from broker_factory import get_all_active_broker_clients
+            active_clients = await asyncio.to_thread(get_all_active_broker_clients)
+            lines = ["💼 *ACTIVE ANGEL ONE POSITIONS (ALL ACCOUNTS)*\n━━━━━━━━━━━━━━━━━━━━━━━━"]
+            total_open = 0
+            for acct_id, broker, acct_dict in active_clients:
+                positions = await asyncio.to_thread(broker.positions) if hasattr(broker, "positions") else []
+                open_pos = [p for p in (positions or []) if int(p.get("netqty", 0) or 0) != 0]
+                for p in open_pos:
+                    total_open += 1
+                    tsym = p.get("tradingsymbol")
+                    qty = int(p.get("netqty", 0))
+                    avg = float(p.get("buyavgprice") or p.get("sellavgprice") or 0.0)
+                    ltp = float(p.get("ltp") or 0.0)
+                    pnl = float(p.get("pnl") or (ltp - avg) * qty)
+                    lines.append(
+                        f"• *[{acct_dict.get('name', acct_id)}] {tsym}* (`{qty} Qty`)\n"
+                        f"  Entry: `₹{avg:,.2f}` | LTP: `₹{ltp:,.2f}` | P&L: `*₹{pnl:+,.2f}*`"
+                    )
 
-            if not open_pos:
+            if total_open == 0:
                 await self._send_message(
                     chat_id,
-                    "💼 *ACTIVE POSITIONS*\n━━━━━━━━━━━━━━━━━━━━━━━━\nNo open live positions on Angel One right now."
+                    "💼 *ACTIVE POSITIONS*\n━━━━━━━━━━━━━━━━━━━━━━━━\nNo open live positions on any Angel One account right now."
                 )
                 return
 
-            lines = ["💼 *ACTIVE ANGEL ONE POSITIONS*\n━━━━━━━━━━━━━━━━━━━━━━━━"]
-            for p in open_pos:
-                tsym = p.get("tradingsymbol")
-                qty = int(p.get("netqty", 0))
-                avg = float(p.get("buyavgprice") or p.get("sellavgprice") or 0.0)
-                ltp = float(p.get("ltp") or 0.0)
-                pnl = float(p.get("pnl") or (ltp - avg) * qty)
-                lines.append(
-                    f"• *{tsym}* (`{qty} Qty`)\n"
-                    f"  Entry: `₹{avg:,.2f}` | LTP: `₹{ltp:,.2f}` | P&L: `*₹{pnl:+,.2f}*`"
-                )
             lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
             await self._send_message(chat_id, "\n".join(lines))
         except Exception as e:
@@ -349,16 +382,28 @@ class TelegramBotService:
 
     async def _cmd_close_all(self, chat_id: str):
         try:
-            logger.warning("⚡ TELEGRAM COMMAND: SQUARING OFF ALL ACTIVE TRADES")
-            from broker_factory import get_broker_client
-            broker = await asyncio.to_thread(get_broker_client, config.OWNER_EMAIL)
-            ok = False
-            if broker and hasattr(broker, "liquidate_all_positions"):
-                ok = await asyncio.to_thread(broker.liquidate_all_positions)
+            logger.warning("⚡ TELEGRAM COMMAND: SQUARING OFF ALL ACTIVE TRADES ACROSS ALL ACCOUNTS")
+            from broker_factory import get_all_active_broker_clients
+            active_clients = await asyncio.to_thread(get_all_active_broker_clients)
+
+            async def _liq_one(acct_id, broker, acct_dict):
+                name = acct_dict.get("name", acct_id)
+                if broker and hasattr(broker, "liquidate_all_positions"):
+                    ok = await asyncio.to_thread(broker.liquidate_all_positions)
+                    return f"• *{name}* (`{acct_id}`): {'✅ SQUARED OFF' if ok else '❌ FAILED — CHECK BROKER APP'}"
+                return f"• *{name}* (`{acct_id}`): ⚠️ Liquidation unsupported"
+
+            results = await asyncio.gather(
+                *[_liq_one(aid, brk, ad) for aid, brk, ad in active_clients],
+                return_exceptions=True
+            )
+            lines = [str(r) if not isinstance(r, Exception) else f"• ❌ Error: {r}" for r in results]
             await self._send_message(
                 chat_id,
-                f"⚡ *SQUARE-OFF {'EXECUTED' if ok else 'ATTEMPTED'}*\n\n"
-                "All open Angel One orders cancelled and positions squared off at market price."
+                "⚡ *MULTI-ACCOUNT EMERGENCY SQUARE-OFF*\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                + "\n".join(lines) + "\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━"
             )
         except Exception as e:
             await self._send_message(chat_id, f"❌ Square-off error: {e}")

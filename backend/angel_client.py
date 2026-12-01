@@ -1,13 +1,40 @@
 
 import time
+import json
 import logging
 import pyotp
 from datetime import datetime
+from zoneinfo import ZoneInfo
+from urllib.parse import urljoin
+import requests
+from requests.adapters import HTTPAdapter
 from SmartApi import SmartConnect
+import SmartApi.smartExceptions as smart_ex
 from config import config
 
+IST = ZoneInfo("Asia/Kolkata")
+
+def _ist_now() -> datetime:
+    return datetime.now(IST)
+
+def _round_tick(price: float, tick: float = 0.05) -> float:
+    """Rounds a price to the nearest NSE F&O tick size (₹0.05)."""
+    return round(round(float(price) / tick) * tick, 2)
+
+def _normalize_angel_product(product: str) -> str:
+    p = str(product or "MIS").strip().upper()
+    if p in ("MIS", "INTRADAY"):
+        return "INTRADAY"
+    if p in ("NRML", "CARRYFORWARD"):
+        return "CARRYFORWARD"
+    if p in ("CNC", "DELIVERY"):
+        return "DELIVERY"
+    if p in ("BO", "CO", "MARGIN"):
+        return p
+    return "INTRADAY"
+
 logger = logging.getLogger("AngelClient")
-print("--- ANGEL CLIENT VERSION: 2.1 (MANUAL_LTP_FIX) ---")
+print("--- ANGEL CLIENT VERSION: 3.0 (HARDENED_REAL_MONEY) ---")
 
 class AngelClient:
     def __init__(self, api_key, client_id, password, totp_key=None, source_ip=None):
@@ -17,6 +44,7 @@ class AngelClient:
         self.totp_key = totp_key
         self.source_ip = source_ip
         self.smart_api = None
+        self._http_session = requests.Session()
         self.token_map = {} # Cache for symbol -> token
         self.failed_token_cache = {} # Cooldown cache for failed token lookups: symbol -> timestamp
         self._scrip_master_index = None
@@ -49,7 +77,7 @@ class AngelClient:
         if self.api_key == "api_key" or (self.smart_api and "MagicMock" in type(self.smart_api).__name__):
             return True
 
-        now = datetime.now()
+        now = _ist_now()
         today_str = now.strftime("%Y-%m-%d")
         needs_relogin = (
             force
@@ -66,17 +94,116 @@ class AngelClient:
             self._login()
         return getattr(self, "login_error", None) is None
 
+    def _build_http_session(self):
+        """
+        Creates a dedicated per-instance requests.Session, optionally bound to self.source_ip.
+        Completely thread-safe: never mutates the global requests.request function.
+        """
+        import socket
+        sess = requests.Session()
+        self._bound_source_ip = None
+
+        if self.source_ip:
+            try:
+                class SourceIPAdapter(HTTPAdapter):
+                    def __init__(self, sip, **kwargs):
+                        self.sip = sip
+                        super().__init__(**kwargs)
+                    def init_poolmanager(self, *args, **kwargs):
+                        kwargs['source_address'] = (self.sip, 0)
+                        return super().init_poolmanager(*args, **kwargs)
+
+                test_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    test_sock.bind((self.source_ip, 0))
+                finally:
+                    test_sock.close()
+
+                adapter = SourceIPAdapter(self.source_ip)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                self._bound_source_ip = self.source_ip
+                logger.info(f"✅ [AngelClient {self.client_id}] Bound per-instance HTTP session to local source IP: {self.source_ip}")
+            except Exception as b_err:
+                logger.info(f"ℹ️ [AngelClient {self.client_id}] Source IP {self.source_ip} not bindable on this machine ({b_err}). Using default network.")
+        return sess
+
+    def _attach_session_to_smart_api(self, smart_api_obj, http_session):
+        """
+        Replaces smart_api_obj._request with a thread-safe instance method backed by http_session
+        so concurrent multi-account calls never race on the global requests.request symbol.
+        """
+        if "MagicMock" in type(smart_api_obj).__name__:
+            return
+
+        def _isolated_request(route, method, parameters=None):
+            params = parameters.copy() if parameters else {}
+            uri = smart_api_obj._routes[route].format(**params)
+            url = urljoin(smart_api_obj.root, uri)
+
+            headers = smart_api_obj.requestHeaders()
+            if getattr(smart_api_obj, "access_token", None):
+                headers["Authorization"] = f"Bearer {smart_api_obj.access_token}"
+
+            try:
+                r = http_session.request(
+                    method,
+                    url,
+                    data=json.dumps(params) if method in ["POST", "PUT"] else None,
+                    params=json.dumps(params) if method in ["GET", "DELETE"] else None,
+                    headers=headers,
+                    verify=not getattr(smart_api_obj, "disable_ssl", False),
+                    allow_redirects=True,
+                    timeout=getattr(smart_api_obj, "timeout", 15),
+                    proxies=getattr(smart_api_obj, "proxies", None),
+                )
+            except Exception as e:
+                logger.error(f"Error making {method} request to {url} (Client {self.client_id}, SourceIP={self._bound_source_ip}): {e}")
+                raise
+
+            if "json" in headers.get("Content-type", ""):
+                try:
+                    data = json.loads(r.content.decode("utf8"))
+                except ValueError:
+                    raise smart_ex.DataException(
+                        "Couldn't parse the JSON response received from the server: {content}".format(
+                            content=r.content
+                        )
+                    )
+                if data.get("error_type"):
+                    if getattr(smart_api_obj, "session_expiry_hook", None) and r.status_code == 403 and data["error_type"] == "TokenException":
+                        smart_api_obj.session_expiry_hook()
+                    exp = getattr(smart_ex, data["error_type"], smart_ex.GeneralException)
+                    raise exp(data["message"], code=r.status_code)
+                if data.get("status", False) is False:
+                    logger.error(f"SmartAPI {method} {url} returned status=False: {data.get('message')} (Code={data.get('errorCode') or data.get('errorcode')})")
+                return data
+            elif "csv" in headers.get("Content-type", ""):
+                return r.content
+            else:
+                raise smart_ex.DataException(
+                    "Unknown Content-type ({content_type}) with response: ({content})".format(
+                        content_type=headers.get("Content-type"),
+                        content=r.content,
+                    )
+                )
+
+        smart_api_obj._request = _isolated_request
+
     def _login(self):
         try:
-            # Dynamic IP Detection
+            # 1. Build per-instance bound HTTP session FIRST so IP detection uses the account's actual outbound IP
+            self._http_session = self._build_http_session()
+
+            # 2. Dynamic Public IP Detection via the account's own bound session
             default_ip = "152.57.198.248"
             try:
-                import requests, re
-                resp = requests.get("https://api.ipify.org", timeout=5)
+                import re
+                resp = self._http_session.get("https://api.ipify.org", timeout=5)
                 cand_ip = resp.text.strip()
                 if resp.status_code == 200 and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", cand_ip):
                     self.clientPublicIP = cand_ip
-                    logger.info(f"Dynamic IP Detection: {cand_ip}")
+                    logger.info(f"Dynamic IP Detection ({self.client_id}): {cand_ip}")
                 else:
                     self.clientPublicIP = default_ip
                     logger.warning(f"Non-IP response from ipify ({cand_ip[:40]}), using fallback: {default_ip}")
@@ -92,41 +219,8 @@ class AngelClient:
             import socket
             socket.setdefaulttimeout(15) # Global fallback
 
-            # Bind to specific local source IP if available on this host (e.g. secondary IP 10.0.0.107 on Oracle Cloud)
-            if self.source_ip:
-                try:
-                    from requests.adapters import HTTPAdapter
-                    
-                    class SourceIPAdapter(HTTPAdapter):
-                        def __init__(self, sip, **kwargs):
-                            self.sip = sip
-                            super().__init__(**kwargs)
-                        def init_poolmanager(self, *args, **kwargs):
-                            kwargs['source_address'] = (self.sip, 0)
-                            return super().init_poolmanager(*args, **kwargs)
-
-                    test_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    test_sock.bind((self.source_ip, 0))
-                    test_sock.close()
-
-                    bound_sess = requests.Session()
-                    adapter = SourceIPAdapter(self.source_ip)
-                    bound_sess.mount("https://", adapter)
-                    bound_sess.mount("http://", adapter)
-
-                    orig_smart_request = self.smart_api._request
-                    def bound_smart_request(route, method, parameters=None):
-                        old_requests_req = requests.request
-                        try:
-                            requests.request = bound_sess.request
-                            return orig_smart_request(route, method, parameters=parameters)
-                        finally:
-                            requests.request = old_requests_req
-
-                    self.smart_api._request = bound_smart_request
-                    logger.info(f"✅ [AngelClient {self.client_id}] Bound SmartConnect to local source IP: {self.source_ip}")
-                except Exception as b_err:
-                    logger.info(f"ℹ️ [AngelClient {self.client_id}] Source IP {self.source_ip} not bindable on this machine ({b_err}). Using default network.")
+            # Wire thread-safe per-instance session into SmartConnect (zero global requests.request mutation)
+            self._attach_session_to_smart_api(self.smart_api, self._http_session)
             
             # Generate TOTP if key is provided
             totp_val = None
@@ -157,7 +251,7 @@ class AngelClient:
 
                     totp = pyotp.TOTP(clean_totp)
                     totp_val = totp.now()
-                    logger.info(f"Generated TOTP Code: {totp_val} at {datetime.now().strftime('%H:%M:%S')}")
+                    logger.info(f"Generated TOTP code (redacted) for {self.client_id} at {_ist_now().strftime('%H:%M:%S IST')}")
                 except Exception as e:
                     logger.error(f"Error generating TOTP for {self.client_id}: {e}")
                     import traceback
@@ -242,10 +336,10 @@ class AngelClient:
                 raise
 
             self.login_error = None
-            self._last_login_date = datetime.now().strftime("%Y-%m-%d")
-            self._last_login_ts = datetime.now()
+            self._last_login_date = _ist_now().strftime("%Y-%m-%d")
+            self._last_login_ts = _ist_now()
             self._cached_conn_status = True
-            self._last_conn_check = datetime.now()
+            self._last_conn_check = _ist_now()
             logger.info("Angel Client fully initialized.")
             
         except Exception as e:
@@ -269,7 +363,7 @@ class AngelClient:
             return False
             
         # Check cache
-        now = datetime.now()
+        now = _ist_now()
         if hasattr(self, '_last_conn_check'):
             if (now - self._last_conn_check).total_seconds() < 60:
                 return getattr(self, '_cached_conn_status', False)
@@ -341,7 +435,7 @@ class AngelClient:
         """
         if not self.smart_api:
             return {"status": False, "availablecash": 0.0, "net": 0.0}
-        now = datetime.now()
+        now = _ist_now()
         cached_funds = getattr(self, "_cached_funds", None)
         last_funds_ts = getattr(self, "_last_funds_ts", None)
         if not force and cached_funds and last_funds_ts and (now - last_funds_ts).total_seconds() < 20.0:
@@ -425,7 +519,11 @@ class AngelClient:
                 "NIFTY MID SELECT": ("NSE", "NIFTY MID SELECT", "99926074"),
                 "NIFTY_MID_SELECT.NS": ("NSE", "NIFTY MID SELECT", "99926074"),
                 "Nifty Bank": ("NSE", "Nifty Bank", "99926009"),
+                "NIFTY BANK": ("NSE", "Nifty Bank", "99926009"),
                 "Nifty 50": ("NSE", "Nifty 50", "99926000"),
+                "NIFTY 50": ("NSE", "Nifty 50", "99926000"),
+                "NIFTY FIN SERVICE": ("NSE", "Nifty Fin Services", "99926037"),
+                "NIFTY FIN SERVICES": ("NSE", "Nifty Fin Services", "99926037"),
                 "NIFTY MIDCAP 100": ("NSE", "NIFTY MIDCAP 100", "99926011"),
                 "SBIN": ("NSE", "SBIN-EQ", "3045"),
                 "^NSEBANK": ("NSE", "Nifty Bank", "99926009"),
@@ -436,14 +534,14 @@ class AngelClient:
                 "^INDIAVIX": ("NSE", "India VIX", "99926017"),
             }
             
-            if symbol in mapping:
-                res = mapping[symbol]
+            if symbol in mapping or symbol.upper() in mapping:
+                res = mapping.get(symbol) or mapping[symbol.upper()]
                 self.token_map[symbol_str] = res
                 return res
 
             # Negative-cache guard: skip repeated failed lookups within 5 minutes
             fail_ts = self.failed_token_cache.get(symbol_str)
-            if fail_ts and (datetime.now() - fail_ts).total_seconds() < 300:
+            if fail_ts and (_ist_now() - fail_ts).total_seconds() < 300:
                 return exchange, symbol, None
 
             # Resolve NFO option shorthand (e.g. BANKNIFTY57900CE, NIFTY24600PE) or generic scrip
@@ -455,7 +553,7 @@ class AngelClient:
                 self.failed_token_cache.pop(symbol_str, None)
                 return resolved
             
-            self.failed_token_cache[symbol_str] = datetime.now()
+            self.failed_token_cache[symbol_str] = _ist_now()
             logger.warning(f"Using generic lookup for {symbol} (unresolved, cached for 5m cooldown)")
             return exchange, symbol, None
             
@@ -468,7 +566,7 @@ class AngelClient:
         Loads and caches Angel One's official OpenAPIScripMaster.json (filtered to NFO index options/futures)
         so option symbols like BANKNIFTY59800CE resolve to the exact nearest-expiry contract token in <1ms.
         """
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = _ist_now().strftime("%Y-%m-%d")
         if self._scrip_master_index is not None and self._scrip_master_loaded_date == today_str:
             return self._scrip_master_index
 
@@ -542,7 +640,7 @@ class AngelClient:
 
         index = {}
         if records:
-            today_dt = datetime.now().date()
+            today_dt = _ist_now().date()
             for r in records:
                 exp_str = r.get("expiry", "")
                 exp_dt = None
@@ -628,7 +726,7 @@ class AngelClient:
         clean_sym = (tradingsymbol or "").strip().upper()
         if ":" in clean_sym:
             _, clean_sym = clean_sym.split(":", 1)
-        now = datetime.now()
+        now = _ist_now()
         intraday_frac = max(0.15, min(1.0, (15.5 - (now.hour + now.minute / 60.0)) / 6.25))
         try:
             sm_index = self._load_nfo_scrip_master() or {}
@@ -784,23 +882,28 @@ class AngelClient:
             except Exception as e:
                 logger.warning(f"SDK LTP failed: {e}. Trying manual fallback...")
 
-            # ATTEMPT 2: Manual Request (Bearer)
+            # ATTEMPT 2: Manual Request (Bearer) via per-instance bound session with explicit timeout
             h1 = headers_base.copy()
             h1["Authorization"] = f"Bearer {self.smart_api.jwtToken}"
-            r1 = requests.post(url, headers=h1, data=json.dumps(payload))
+            http_sess = getattr(self, "_http_session", None) or requests
+            r1 = http_sess.post(url, headers=h1, data=json.dumps(payload), timeout=10)
             res = r1.json()
             
-            if not res.get('status') and res.get('errorCode') == 'AG8001':
-                logger.warning("Session Expired (AG8001) in Manual LTP. Refreshing...")
-                self._login()
+            if not res.get('status') and self._is_session_expired_response(res):
+                logger.warning("Session Expired in Manual LTP. Refreshing...")
+                self.ensure_session(force=True)
                 h1["Authorization"] = f"Bearer {self.smart_api.jwtToken}"
-                r1 = requests.post(url, headers=h1, data=json.dumps(payload))
+                http_sess = getattr(self, "_http_session", None) or requests
+                r1 = http_sess.post(url, headers=h1, data=json.dumps(payload), timeout=10)
                 res = r1.json()
 
             if res.get('status'):
                 data_node = res['data']
                 ltp_val = data_node.get('ltp', data_node.get('last_price', 0))
-                return {instrument_token: {"instrument_token": token, "last_price": ltp_val}}
+                out = {instrument_token: {"instrument_token": token, "last_price": ltp_val}}
+                if ltp_val:
+                    ltp_cache[instrument_token] = (now_ts, out)
+                return out
             else:
                 logger.error(f"LTP Final Failure for {instrument_token}: {res.get('message')} (Code: {res.get('errorCode')})")
                 return {}
@@ -1069,10 +1172,10 @@ class AngelClient:
             raise Exception("Broker not connected")
             
         try:
-            # Map parameters to Angel format
-            angel_product = "INTRADAY" if product == "MIS" else "DELIVERY" 
-            if product == "CNC": angel_product = "DELIVERY"
-            if product == "NRML": angel_product = "CARRYFORWARD"
+            self.ensure_session(force=False)
+
+            # Normalize product safely across Kite ('MIS'/'NRML'/'CNC') and Angel ('INTRADAY'/'CARRYFORWARD'/'DELIVERY')
+            angel_product = _normalize_angel_product(product)
             
             # 1. TRADABLE RESOLUTION: If it's a non-tradable index, try to resolve to Future
             if tradingsymbol.upper() in ["BANKNIFTY", "NIFTY", "FINNIFTY", "MIDCPNIFTY"]:
@@ -1093,6 +1196,7 @@ class AngelClient:
             if "STOPLOSS" in str(order_type).upper() and final_variety == "NORMAL":
                 final_variety = "STOPLOSS"
 
+            norm_price = _round_tick(price) if (price is not None and float(price) > 0) else 0
             orderparams = {
                 "variety": final_variety, 
                 "tradingsymbol": res_symbol, # Use resolved symbol (e.g. SBIN-EQ)
@@ -1102,17 +1206,17 @@ class AngelClient:
                 "ordertype": order_type,
                 "producttype": angel_product,
                 "duration": validity,
-                "price": price if price else 0,
-                "quantity": quantity
+                "price": norm_price,
+                "quantity": int(quantity)
             }
             if trigger_price is not None and float(trigger_price) > 0:
-                orderparams["triggerprice"] = str(round(float(trigger_price), 1))
+                orderparams["triggerprice"] = str(_round_tick(trigger_price))
             
             if not orderparams["symboltoken"]:
                  raise Exception(f"Could not resolve token for {tradingsymbol}")
             
             # Log the final parameters being sent
-            logger.info(f"Placing Angel Order: {res_symbol} ({res_token}) Qty:{quantity} {transaction_type} Variety:{final_variety}")
+            logger.info(f"Placing Angel Order [{self.client_id}]: {res_symbol} ({res_token}) Qty:{quantity} {transaction_type} {order_type} @ {norm_price} Product:{angel_product} Variety:{final_variety}")
 
             if self.api_key == "api_key" or "MagicMock" in type(self.smart_api).__name__:
                 order_id = self.smart_api.placeOrder(orderparams)
@@ -1121,36 +1225,36 @@ class AngelClient:
 
             raw_res = self.smart_api._postRequest("api.order.place", dict(orderparams))
             
-            # Handle Session Expire
-            if isinstance(raw_res, dict) and raw_res.get('errorCode') == 'AG8001':
-                 logger.warning("Session Expired (AG8001) in place_order. Retrying...")
-                 self._login()
+            # Handle Session Expire (all JWT/session error codes)
+            if isinstance(raw_res, dict) and self._is_session_expired_response(raw_res):
+                 logger.warning(f"Session expired in place_order ({raw_res.get('errorCode')}). Re-authenticating and retrying...")
+                 self.ensure_session(force=True)
                  raw_res = self.smart_api._postRequest("api.order.place", dict(orderparams))
 
             if isinstance(raw_res, dict):
                 if raw_res.get("status") is True and raw_res.get("data") and raw_res["data"].get("orderid"):
                     order_id = raw_res["data"]["orderid"]
                     self.invalidate_funds_cache()
-                    logger.info(f"Order placed via Angel. ID: {order_id}")
+                    logger.info(f"Order placed via Angel [{self.client_id}]. ID: {order_id}")
                     return order_id
                 err_code = raw_res.get("errorCode") or raw_res.get("errorcode") or "UNKNOWN"
                 err_msg = raw_res.get("message") or "Order rejected by Angel One API"
                 raise RuntimeError(f"Angel One Order Rejected [{err_code}]: {err_msg}")
             elif isinstance(raw_res, str) and raw_res.strip():
-                logger.info(f"Order placed via Angel. ID: {raw_res}")
+                logger.info(f"Order placed via Angel [{self.client_id}]. ID: {raw_res}")
                 return raw_res
             else:
                 raise RuntimeError(f"Angel One Order Placement returned empty response: {raw_res}")
         except Exception as e:
-            logger.error(f"Angel Order Placement Error: {e}")
+            logger.error(f"Angel Order Placement Error [{self.client_id}]: {e}")
             raise
 
     def modify_order(self, order_id, price=None, trigger_price=None, quantity=None, order_type="LIMIT", variety="NORMAL", product="MIS", tradingsymbol=None, exchange="NFO", symboltoken=None, transaction_type=None, **kwargs):
         if not self.smart_api:
             raise Exception("Broker not connected")
         try:
-            angel_product = "INTRADAY" if product == "MIS" else "DELIVERY"
-            if product == "NRML": angel_product = "CARRYFORWARD"
+            self.ensure_session(force=False)
+            angel_product = _normalize_angel_product(product)
             res_token = symboltoken
             res_symbol = tradingsymbol
             if not res_token and tradingsymbol:
@@ -1160,26 +1264,36 @@ class AngelClient:
             if "STOPLOSS" in str(order_type).upper() and final_variety == "NORMAL":
                 final_variety = "STOPLOSS"
 
+            norm_price = _round_tick(price) if (price is not None and float(price) > 0) else 0
             orderparams = {
                 "variety": final_variety,
                 "orderid": str(order_id),
                 "ordertype": order_type,
                 "producttype": angel_product,
                 "duration": "DAY",
-                "price": price if price else 0,
-                "quantity": quantity if quantity else 1,
+                "price": norm_price,
+                "quantity": int(quantity) if quantity else 1,
                 "tradingsymbol": res_symbol,
                 "symboltoken": res_token or "",
                 "exchange": exchange
             }
             tp = trigger_price if trigger_price is not None else (kwargs.get("trigger_price") or kwargs.get("triggerprice"))
             if tp is not None and float(tp) > 0:
-                orderparams["triggerprice"] = str(round(float(tp), 1))
+                orderparams["triggerprice"] = str(_round_tick(tp))
 
-            logger.info(f"Modifying Angel Order {order_id}: Price={price}, Trigger={tp}, Qty={quantity}")
-            return self.smart_api.modifyOrder(orderparams)
+            logger.info(f"Modifying Angel Order {order_id} [{self.client_id}]: Price={norm_price}, Trigger={tp}, Qty={quantity}, Variety={final_variety}")
+            res = self.smart_api.modifyOrder(orderparams)
+            if isinstance(res, dict) and self._is_session_expired_response(res):
+                logger.warning(f"Session expired in modify_order({order_id}). Re-authenticating and retrying...")
+                self.ensure_session(force=True)
+                res = self.smart_api.modifyOrder(orderparams)
+            if isinstance(res, dict) and res.get("status") is False:
+                err_code = res.get("errorCode") or res.get("errorcode") or "UNKNOWN"
+                err_msg = res.get("message") or "Modify rejected"
+                raise RuntimeError(f"Angel One Modify Order Rejected [{err_code}]: {err_msg}")
+            return res
         except Exception as e:
-            logger.error(f"Angel Order Modification Error: {e}")
+            logger.error(f"Angel Order Modification Error [{self.client_id}]: {e}")
             raise
 
     def place_stoploss_order(self, exchange: str, tradingsymbol: str, transaction_type: str, quantity: int, trigger_price: float, price: float = None, product: str = "MIS"):
@@ -1187,12 +1301,22 @@ class AngelClient:
         Places a guaranteed exchange-registered Stop-Loss Limit (SL-L) order directly on Angel One.
         For long positions, transaction_type is 'SELL', triggers at trigger_price, with limit price slightly below.
         """
+        trigger_price = max(0.10, _round_tick(trigger_price))
         if price is None:
-            # 1.5% below trigger price for sell SL-L to guarantee fill on trigger
-            price = round(trigger_price * 0.985, 1) if transaction_type.upper() == "SELL" else round(trigger_price * 1.015, 1)
-        price = max(0.5, round(price, 1))
-        trigger_price = max(0.5, round(trigger_price, 1))
-        logger.info(f"🛡️ [ExchangeSL] Placing Angel One SL-L: {exchange}:{tradingsymbol} {transaction_type} x {quantity} (Trigger: ₹{trigger_price:.2f}, Price: ₹{price:.2f})")
+            # 2.5% buffer (minimum ₹1.0) below trigger price for SELL SL-L to survive option gap-downs
+            raw_limit = trigger_price * 0.975 if transaction_type.upper() == "SELL" else trigger_price * 1.025
+            if transaction_type.upper() == "SELL":
+                raw_limit = min(raw_limit, trigger_price - 1.0)
+            else:
+                raw_limit = max(raw_limit, trigger_price + 1.0)
+            price = _round_tick(raw_limit)
+        price = max(0.05, _round_tick(price))
+        if transaction_type.upper() == "SELL" and price > trigger_price:
+            price = max(0.05, _round_tick(trigger_price - 0.50))
+        elif transaction_type.upper() == "BUY" and price < trigger_price:
+            price = _round_tick(trigger_price + 0.50)
+
+        logger.info(f"🛡️ [ExchangeSL] Placing Angel One SL-L [{self.client_id}]: {exchange}:{tradingsymbol} {transaction_type} x {quantity} (Trigger: ₹{trigger_price:.2f}, Limit: ₹{price:.2f}, Product: {product})")
         return self.place_order(
             variety="STOPLOSS",
             exchange=exchange,
@@ -1226,10 +1350,21 @@ class AngelClient:
         if not self.smart_api:
             raise Exception("Broker not connected")
         try:
-            logger.info(f"Cancelling Angel Order: {order_id}")
-            return self.smart_api.cancelOrder(str(order_id), variety or "NORMAL")
+            self.ensure_session(force=False)
+            eff_variety = variety or "NORMAL"
+            logger.info(f"Cancelling Angel Order [{self.client_id}]: {order_id} (Variety: {eff_variety})")
+            res = self.smart_api.cancelOrder(str(order_id), eff_variety)
+            if isinstance(res, dict) and self._is_session_expired_response(res):
+                logger.warning(f"Session expired in cancel_order({order_id}). Re-authenticating and retrying...")
+                self.ensure_session(force=True)
+                res = self.smart_api.cancelOrder(str(order_id), eff_variety)
+            if isinstance(res, dict) and res.get("status") is False:
+                err_code = res.get("errorCode") or res.get("errorcode") or "UNKNOWN"
+                err_msg = res.get("message") or "Cancel rejected"
+                logger.warning(f"Angel Cancel Order returned status=False [{err_code}]: {err_msg}")
+            return res
         except Exception as e:
-            logger.error(f"Angel Cancel Order Error: {e}")
+            logger.error(f"Angel Cancel Order Error [{self.client_id}]: {e}")
             raise
 
     def get_option_chain(self, symbol="NSE:BANKNIFTY", expiry=None):
@@ -1336,10 +1471,15 @@ class AngelClient:
                      
             # Formatting Final Return
             strikes = []
+            has_live_quotes = any(
+                (sd['ce_premium'] > 0 or sd['pe_premium'] > 0 or sd['oi_ce'] > 0 or sd['oi_pe'] > 0)
+                for sd in strike_data.values()
+            )
             for strike_val in sorted(strike_data.keys()):
                 sd = strike_data[strike_val]
+                is_synth = (sd['ce_premium'] == 0 or sd['pe_premium'] == 0)
                 
-                # Mock if 0 (token search failure or API error)
+                # Fallback estimate only if 0 (token search failure or API error), explicitly flagged
                 if sd['ce_premium'] == 0: sd['ce_premium'] = max(10, (last_price - strike_val) + 100)
                 if sd['pe_premium'] == 0: sd['pe_premium'] = max(10, (strike_val - last_price) + 100)
                 
@@ -1348,10 +1488,12 @@ class AngelClient:
                     "ce_premium": float(sd['ce_premium']),
                     "pe_premium": float(sd['pe_premium']),
                     "oi_ce": int(sd['oi_ce']),
-                    "oi_pe": int(sd['oi_pe'])
+                    "oi_pe": int(sd['oi_pe']),
+                    "is_synthetic": is_synth,
                 })
 
-            if strikes:
+            # Only cache live market chains so synthetic fallback data never gets served for 10s
+            if strikes and has_live_quotes:
                 oc_cache[cache_key] = (now_ts, strikes)
             return strikes
         except Exception as e:
@@ -1381,19 +1523,31 @@ class AngelClient:
                 normalized_orders = []
                 for o in data:
                     raw_status = o.get("status") or o.get("orderstatus") or "PENDING"
+                    raw_filled = o.get("filledshares")
+                    try:
+                        filled_qty = int(float(raw_filled)) if raw_filled not in (None, "") else 0
+                    except (ValueError, TypeError):
+                        filled_qty = 0
+                    try:
+                        total_qty = int(float(o.get("quantity") or 0))
+                    except (ValueError, TypeError):
+                        total_qty = 0
                     normalized_orders.append({
                         "order_id": o.get("orderid"),
                         "exchange_order_id": o.get("uniqueorderid"),
-                        "status": raw_status, # e.g. "complete", "rejected", "open"
+                        "variety": o.get("variety") or "NORMAL",
+                        "status": raw_status, # e.g. "complete", "rejected", "open", "trigger pending"
+                        "orderstatus": o.get("orderstatus") or raw_status,
                         "tradingsymbol": o.get("tradingsymbol"),
                         "exchange": o.get("exchange"),
                         "transaction_type": o.get("transactiontype"),
                         "order_type": o.get("ordertype") or ("LIMIT" if float(o.get("price") or 0) > 0 else "MARKET"),
-                        "quantity": o.get("quantity"),
-                        "filled_quantity": o.get("filledshares") or o.get("quantity"),
-                        "price": o.get("price"),
-                        "average_price": o.get("averageprice") or o.get("price"),
-                        "product": o.get("producttype") or "MIS",
+                        "quantity": total_qty,
+                        "filled_quantity": filled_qty,
+                        "price": float(o.get("price") or 0.0),
+                        "trigger_price": float(o.get("triggerprice") or 0.0),
+                        "average_price": float(o.get("averageprice") or 0.0),
+                        "product": o.get("producttype") or "INTRADAY",
                         "order_timestamp": o.get("updatetime") or o.get("ordertimestamp"),
                         "status_message": o.get("text") or o.get("rejectionreason") or o.get("status_message")
                     })
@@ -1447,60 +1601,108 @@ class AngelClient:
 
     def liquidate_all_positions(self):
         """
-        EMERGENCY KILL SWITCH: Liquidates ALL open positions and cancels open orders.
+        EMERGENCY KILL SWITCH: Cancels ALL pending orders across ALL varieties (including STOPLOSS/ROBO)
+        and squares off ALL open positions with response verification.
         """
-        logger.critical("🚨 EMERGENCY PROTOCOL INITIATED: LIQUIDATING ALL POSITIONS 🚨")
-        
-        try:
-            # 1. Cancel All Pending Orders
-            orders = self.smart_api.orderBook()
-            if orders and isinstance(orders, dict) and orders.get('status'):
-                orders_data = orders.get('data') or []
-                for order in orders_data:
-                    if order.get('orderstatus') in ['open', 'trigger pending']:
-                        try:
-                            self.smart_api.cancelOrder(order['orderid'], "NORMAL")
-                            logger.info(f"Cancelled Order {order['orderid']}")
-                        except: pass
+        logger.critical(f"🚨 EMERGENCY PROTOCOL INITIATED [{self.client_id}]: LIQUIDATING ALL POSITIONS 🚨")
+        all_ok = True
 
-            # 2. Square Off All Positions
-            positions = self.smart_api.position()
-            if positions and isinstance(positions, dict) and positions.get('status'):
-                data = positions.get('data') or []
+        try:
+            self.ensure_session(force=False)
+
+            # 1. Cancel All Pending Orders across ALL varieties (NORMAL, STOPLOSS, ROBO, AMO)
+            orders_res = self.smart_api.orderBook()
+            if self._is_session_expired_response(orders_res):
+                self.ensure_session(force=True)
+                orders_res = self.smart_api.orderBook()
+
+            cancellable_statuses = {
+                "open", "trigger pending", "pending", "modify pending",
+                "validation pending", "open pending", "after market order req received"
+            }
+            cancelled_any = False
+            if orders_res and isinstance(orders_res, dict) and orders_res.get('status'):
+                orders_data = orders_res.get('data') or []
+                for order in orders_data:
+                    st = str(order.get('orderstatus') or order.get('status') or "").strip().lower()
+                    if st in cancellable_statuses:
+                        oid = str(order.get('orderid') or "")
+                        var = str(order.get('variety') or "").strip().upper()
+                        if not var:
+                            otype = str(order.get('ordertype') or "").upper()
+                            var = "STOPLOSS" if "STOPLOSS" in otype else "NORMAL"
+                        try:
+                            c_res = self.cancel_order(oid, variety=var)
+                            cancelled_any = True
+                            logger.info(f"Cancelled Order {oid} (variety={var}, status={st}): {c_res}")
+                        except Exception as ce:
+                            logger.error(f"Failed to cancel order {oid} (variety={var}): {ce}")
+                            all_ok = False
+
+            # Brief settle delay so cancelled SL orders cannot race with liquidation market orders
+            if cancelled_any:
+                time.sleep(0.4)
+
+            # 2. Re-fetch & Square Off All Open Positions
+            positions_res = self.smart_api.position()
+            if self._is_session_expired_response(positions_res):
+                self.ensure_session(force=True)
+                positions_res = self.smart_api.position()
+
+            if positions_res and isinstance(positions_res, dict) and positions_res.get('status'):
+                data = positions_res.get('data') or []
                 if not data:
-                    logger.info("No open positions to liquidate.")
-                    
+                    logger.info(f"[{self.client_id}] No open positions to liquidate.")
+
                 for pos in data:
-                    net_qty = int(pos.get('netqty', 0))
+                    net_qty = int(float(pos.get('netqty', 0) or 0))
                     if net_qty != 0:
                         symbol = pos['tradingsymbol']
-                        token = pos['symboltoken']
-                        
-                        # Determine Exit Action
+                        token = pos.get('symboltoken')
+                        exch = pos.get('exchange', 'NFO')
+                        prod = _normalize_angel_product(pos.get('producttype', 'INTRADAY'))
+
                         transaction_type = "SELL" if net_qty > 0 else "BUY"
                         qty = abs(net_qty)
-                        
-                        logger.warning(f"Liquidating: {symbol} (Qty: {qty}) -> {transaction_type}")
-                        
+
+                        logger.warning(f"Liquidating [{self.client_id}]: {exch}:{symbol} (Qty: {qty}, Product: {prod}) -> {transaction_type}")
+
                         order_params = {
                             "variety": "NORMAL",
                             "tradingsymbol": symbol,
                             "symboltoken": token,
                             "transactiontype": transaction_type,
-                            "exchange": pos.get('exchange', 'NFO'),
+                            "exchange": exch,
                             "ordertype": "MARKET",
-                            "producttype": pos.get('producttype', 'INTRADAY'),
+                            "producttype": prod,
                             "duration": "DAY",
-                            "quantity": str(qty)
+                            "price": 0,
+                            "quantity": int(qty)
                         }
-                        
+
                         try:
-                            self.smart_api.placeOrder(order_params)
-                            logger.info(f"✔ Liquidation Order Placed for {symbol}")
+                            if self.api_key == "api_key" or "MagicMock" in type(self.smart_api).__name__:
+                                res = self.smart_api.placeOrder(order_params)
+                            else:
+                                res = self.smart_api._postRequest("api.order.place", dict(order_params))
+                            if isinstance(res, dict) and res.get("status") is False:
+                                logger.error(f"❌ Liquidation rejected for {symbol} [{self.client_id}]: {res}")
+                                all_ok = False
+                            elif not res:
+                                logger.error(f"❌ Empty liquidation response for {symbol} [{self.client_id}]")
+                                all_ok = False
+                            else:
+                                self.invalidate_funds_cache()
+                                logger.info(f"✔ Liquidation Order Placed for {symbol} [{self.client_id}]: {res}")
                         except Exception as e:
-                            logger.error(f"❌ Failed to Liquidate {symbol}: {e}")
-            return True
+                            logger.error(f"❌ Failed to Liquidate {symbol} [{self.client_id}]: {e}")
+                            all_ok = False
+            else:
+                logger.error(f"❌ Could not fetch positions during liquidation [{self.client_id}]: {positions_res}")
+                all_ok = False
+
+            return all_ok
 
         except Exception as e:
-            logger.error(f"CRITICAL FAILURE IN LIQUIDATION: {e}")
+            logger.error(f"CRITICAL FAILURE IN LIQUIDATION [{self.client_id}]: {e}")
             return False

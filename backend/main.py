@@ -42,6 +42,32 @@ def get_ist_now() -> datetime:
     """Returns timezone-aware Indian Standard Time (IST), completely immune to host server clock settings."""
     return datetime.now(IST)
 
+def _ensure_ist(dt: Optional[datetime]) -> datetime:
+    """Coerces any naive or aware datetime to IST so datetime subtraction can never raise TypeError."""
+    if dt is None:
+        return get_ist_now()
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt)
+        except Exception:
+            return get_ist_now()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=IST)
+    return dt.astimezone(IST)
+
+def _mask_secret(val: Optional[str]) -> str:
+    """Masks sensitive credentials so GET /api/settings never leaks raw secrets."""
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "••••"
+    return f"••••{s[-4:]}"
+
+# Concurrency locks preventing dual-trigger races between run_autonomous_trading() and /api/cloud/pulse
+_position_monitor_lock = asyncio.Lock()
+_autopilot_exec_lock = asyncio.Lock()
+
 
 
 # Configure Logging
@@ -194,7 +220,7 @@ async def run_watchdog():
                     simulation_task = asyncio.create_task(simulation_engine.run_simulation_loop(intelligence, broadcast_func=ws_manager.broadcast))
 
             # Daily Automated Maintenance System
-            now = datetime.now()
+            now = get_ist_now()
 
             # Phase 0: Post-Market GitHub Backup Sync (15:35 IST)
             if now.hour == 15 and now.minute == 35:
@@ -253,78 +279,91 @@ def get_hybrid_trailing_profile(
     Computes dynamic risk, target, and trailing stop-loss percentages based on live market regime,
     macro trend expansion, technical conviction, sentiment mood, 5m ATR volatility, and India VIX.
     
-    Institutional F&O Profit Ladder & VIX Modulator:
-    - Adaptive Initial Stop-Loss: -14.0% to -18.0% calibrated via 5m ATR (room to breathe on option noise).
-    - Breakeven Lock: At +18% to +20% peak, lock SL at +1.5% net profit (covers STT/charges, zero risk).
-    - Stage 1 Trail: At +30% peak, trail SL to +15% (locks in solid base win).
-    - Stage 2 Runner: At +50% peak, trail SL to +30% (locks in major win).
-    - Stage 3 Mega-Gamma Trail: At +75% peak, trail 18% behind peak (rides 0DTE multi-bagger runners).
-    - VIX Multiplier: Low VIX (< 12.5) tightens target to +35% (theta defense); High VIX (> 18.0) widens trailing gap to 18%.
-    - Target: +35% to +100% with Runner Exemption.
+    Institutional F&O Staged Profit Ladder & VIX Modulator:
+    - Adaptive Initial Stop-Loss: -12.0% to -16.0% calibrated via 5m ATR.
+    - Breakeven Lock: At +16% to +18% peak (noise-immune), lock SL at +2.0% net profit (covers STT/charges).
+    - Staged Partial Profit (Target 1): At +22% to +28%, scale out 50% lots to lock guaranteed cash.
+      For 1-lot accounts, Target 1 instantly ratchets trailing SL to +15.0% profit-lock.
+    - Stage 1 Trail: At +25% to +28% peak, trail SL 10-12% behind peak.
+    - Stage 2 Super-Runner: At +38% to +45% peak, trail SL 12-15% behind peak.
+    - Stage 3 Mega-Gamma Trail: At +55% to +70% peak, trail 15-18% behind peak (rides 0DTE multi-baggers).
+    - Theta Decay Defense: Accelerates maximum hold exit if trade is active post-13:00 IST.
     """
     reg_upper = (regime or "").upper()
-    is_high_conviction = abs(technical_score) >= 0.8 or confidence >= 0.72 or abs(sentiment_score) >= 0.7
+    conf_norm = (float(confidence) / 100.0) if float(confidence or 0.0) > 1.0 else float(confidence or 0.0)
+    is_high_conviction = abs(technical_score) >= 0.8 or conf_norm >= 0.72 or abs(sentiment_score) >= 0.7
 
     # Calculate ATR-adaptive initial option stop loss if spot ATR and entry price are known
-    # Typical ATM option delta ≈ 0.50. 1.5x 5m ATR spot move ≈ 0.75x ATR option move.
-    base_sl_pct = -16.0
+    base_sl_pct = -15.0
     if spot_atr > 0.0 and entry_price > 0.0:
         atr_opt_pts = 0.75 * spot_atr
         calc_sl = (atr_opt_pts / entry_price) * 100.0
-        # Bound initial SL between -12.0% (strict defense) and -18.0% (maximum noise tolerance)
-        base_sl_pct = -round(min(18.0, max(12.0, calc_sl)), 1)
+        # Bound initial SL between -12.0% (strict defense) and -16.0% (disciplined risk limit)
+        base_sl_pct = -round(min(16.0, max(12.0, calc_sl)), 1)
+
+    now_ist = get_ist_now()
+    is_afternoon_theta_zone = now_ist.hour > 13 or (now_ist.hour == 13 and now_ist.minute >= 0)
     
     # 1. Trending Expansion Days (High Momentum / High Conviction Breakout)
     if any(k in reg_upper for k in ("TREND", "EXPANSION", "POWER_HOUR")) or is_high_conviction:
-        target_pct = 100.0 if vix >= 13.0 else 50.0
+        target_pct = 100.0 if vix >= 13.0 else 60.0
         trail_gap = 18.0 if vix >= 18.0 else 15.0
+        max_hold = 30 if is_afternoon_theta_zone else 55
         return {
             "regime_profile": "TRENDING_EXPANSION",
-            "target_pct": target_pct,       # Ride high delta & gamma expansion multi-baggers
-            "stop_loss_pct": base_sl_pct,   # ATR-calibrated stop loss (-14% to -18%)
-            "breakeven_trigger_pct": 10.0,  # OPTIMIZED: Once +10.0% reached, lock breakeven (risk-free)
-            "breakeven_lock_pct": 1.5,      # Lock +1.5% net profit (covers STT/charges + green)
-            "stage1_trigger_pct": 18.0,     # OPTIMIZED: Once +18.0%, trail starts (locks +8% profit)
-            "stage1_trail_gap": 10.0,       # Trail behind peak (locks profit)
-            "stage2_trigger_pct": 35.0,     # Once +35.0%, super-runner engages
-            "stage2_trail_gap": 15.0,       # Trail behind peak
-            "stage3_trigger_pct": 60.0,     # Once +60.0%, mega-gamma trail engages
+            "target_1_pct": 28.0,           # Staged Take-Profit 1: scale 50% or lock +15%
+            "target_1_ratio": 0.5,          # 50% partial exit on multi-lot positions
+            "target_pct": target_pct,       # Full runner target
+            "stop_loss_pct": base_sl_pct,   # ATR-calibrated stop loss (-12% to -16%)
+            "breakeven_trigger_pct": 18.0,  # Noise-resistant breakeven trigger
+            "breakeven_lock_pct": 2.0,      # Lock +2.0% net profit (covers STT/brokerage)
+            "stage1_trigger_pct": 28.0,     # Trail begins
+            "stage1_trail_gap": 12.0,       # 12.0% gap
+            "stage2_trigger_pct": 45.0,     # Super-runner engages
+            "stage2_trail_gap": 15.0,       # 15.0% gap
+            "stage3_trigger_pct": 70.0,     # Mega-gamma trail engages
             "stage3_trail_gap": trail_gap,  # Trail behind peak up to +100%+
-            "max_hold_minutes": 55,         # Base hold; Runner Exemption protects profitable trends
+            "max_hold_minutes": max_hold,   # Theta-sensitive hold limit
         }
     
     # 2. Volatile / Choppy / High VIX Regimes
     if any(k in reg_upper for k in ("VOLATIL", "CHOP", "CRASH")) or vix >= 18.0:
+        max_hold = 18 if is_afternoon_theta_zone else 25
         return {
             "regime_profile": "VOLATILITY_DEFENSE",
-            "target_pct": 40.0 if vix >= 18.0 else 30.0,  # Swift target before mean reversion
+            "target_1_pct": 20.0,           # Swift partial profit taking
+            "target_1_ratio": 0.5,
+            "target_pct": 35.0 if vix >= 18.0 else 30.0,  # Swift target before mean reversion
             "stop_loss_pct": min(-12.0, base_sl_pct),      # Tighter risk cut (-12.0%)
-            "breakeven_trigger_pct": 10.0,  # OPTIMIZED: Early breakeven lock at +10%
+            "breakeven_trigger_pct": 14.0,  # Early breakeven lock in choppy conditions
             "breakeven_lock_pct": 1.5,      # Cover brokerage + 1.5%
-            "stage1_trigger_pct": 18.0,     # Quick trail locks in profit
+            "stage1_trigger_pct": 22.0,     # Quick trail locks in profit
             "stage1_trail_gap": 8.0,        # 8.0% gap
-            "stage2_trigger_pct": 30.0,     # Tighter runner lock
-            "stage2_trail_gap": 12.0,       # 12.0% gap
-            "stage3_trigger_pct": 50.0,     # Stage 3 trail
-            "stage3_trail_gap": 15.0,       # 15.0% gap
-            "max_hold_minutes": 25,         # Quick exit before theta decay hits
+            "stage2_trigger_pct": 32.0,     # Tighter runner lock
+            "stage2_trail_gap": 10.0,       # 10.0% gap
+            "stage3_trigger_pct": 48.0,     # Stage 3 trail
+            "stage3_trail_gap": 12.0,       # 12.0% gap
+            "max_hold_minutes": max_hold,   # Quick exit before theta decay hits
         }
 
     # 3. Standard / Balanced Market Regimes (Low VIX defense)
-    target_bal = 35.0 if vix < 12.5 else 60.0
+    target_bal = 40.0 if vix < 12.5 else 60.0
+    max_hold = 25 if is_afternoon_theta_zone else 40
     return {
         "regime_profile": "BALANCED_NOMINAL",
-        "target_pct": target_bal,
-        "stop_loss_pct": base_sl_pct if base_sl_pct != -16.0 else -15.0,
-        "breakeven_trigger_pct": 10.0,      # OPTIMIZED: Early breakeven lock at +10%
-        "breakeven_lock_pct": 1.5,
-        "stage1_trigger_pct": 20.0,
+        "target_1_pct": 24.0,               # Target 1 partial scale
+        "target_1_ratio": 0.5,
+        "target_pct": target_bal,           # Target 2 runner
+        "stop_loss_pct": base_sl_pct if base_sl_pct != -16.0 else -14.0,
+        "breakeven_trigger_pct": 16.0,      # Noise-resistant breakeven trigger
+        "breakeven_lock_pct": 2.0,          # Covers brokerage + STT + net profit
+        "stage1_trigger_pct": 25.0,
         "stage1_trail_gap": 10.0,
-        "stage2_trigger_pct": 35.0,
-        "stage2_trail_gap": 15.0,
-        "stage3_trigger_pct": 60.0,
-        "stage3_trail_gap": 18.0,
-        "max_hold_minutes": 40,
+        "stage2_trigger_pct": 38.0,
+        "stage2_trail_gap": 12.0,
+        "stage3_trigger_pct": 58.0,
+        "stage3_trail_gap": 15.0,
+        "max_hold_minutes": max_hold,
     }
 
 def record_live_trade_to_observatory(
@@ -348,8 +387,8 @@ def record_live_trade_to_observatory(
     if not eng_instance:
         return
     try:
-        now = datetime.now()
-        entry_time = tracked.get("entry_time") or now
+        now = get_ist_now()
+        entry_time = _ensure_ist(tracked.get("entry_time") or now)
         entry_price = float(tracked.get("entry_price") or exit_price or 0.0)
         target_pct = float(tracked.get("target_pct", 20.0))
         sl_pct = float(tracked.get("stop_loss_pct", -5.0))
@@ -399,204 +438,450 @@ def record_live_trade_to_observatory(
 async def monitor_live_positions_step():
     """
     Monitors open live broker positions across all active Angel One accounts
-    for Stop-Loss (-15%), Target (+25%), Max Hold Duration (15 min), and EOD Square-Off (15:20 IST),
-    and feeds realized PnL to RiskEngine.
+    for Stop-Loss, Target 1 scale-out, Runner Target, Max Hold Duration, GEX Walls, and EOD Square-Off (15:20 IST).
+    Guarded by _position_monitor_lock to prevent concurrent duplicate exits.
     """
-    try:
-        active_clients = await asyncio.to_thread(get_all_active_broker_clients)
-        now = get_ist_now()
-        is_eod_squareoff = now.time() >= time(15, 20)
+    if _position_monitor_lock.locked():
+        logger.debug("⏳ [LivePositionMonitor] Previous monitor pass still active; skipping overlapping tick.")
+        return
 
-        for acct_id, broker, acct_dict in active_clients:
-            if not broker or not hasattr(broker, "positions"):
-                continue
+    async with _position_monitor_lock:
+        try:
+            active_clients = await asyncio.to_thread(get_all_active_broker_clients)
+            now = get_ist_now()
+            is_eod_squareoff = now.time() >= time(15, 20)
 
-            positions = await asyncio.to_thread(broker.positions)
-            if not isinstance(positions, list):
-                continue
-
-            for pos in positions:
-                tsym = pos.get("tradingsymbol")
-                net_qty = int(pos.get("netqty", 0) or 0)
-                exch = pos.get("exchange", "NFO")
-                if not tsym:
+            for acct_id, broker, acct_dict in active_clients:
+                if not broker or not hasattr(broker, "positions"):
                     continue
 
-                acct_pos_key = f"{acct_id}:{tsym}"
-                pos_key = acct_pos_key if acct_pos_key in active_live_positions else (tsym if tsym in active_live_positions else acct_pos_key)
-
-                # If a previously tracked position was manually closed on broker, record realized PnL and Observatory outcome
-                if net_qty == 0:
-                    if pos_key in active_live_positions:
-                        tracked = active_live_positions.pop(pos_key, None)
-                        realised_pnl = float(pos.get("realised") or pos.get("pnl") or 0.0)
-                        autonomous_state["last_trade_exit_at"] = now
-                        autonomous_state["last_trade_option_type"] = "PE" if "PE" in tsym.upper() else "CE"
-                        autonomous_state["last_trade_pnl_inr"] = realised_pnl
-                        if risk_engine and realised_pnl != 0.0:
-                            risk_engine.update_pnl(realised_pnl, trade_id=f"CLOSED_{acct_id}_{tsym}_{now.strftime('%Y%m%d')}")
-                        entry_p = float((tracked or {}).get("entry_price") or 0.0)
-                        exit_p = float(pos.get("ltp") or entry_p)
-                        pnl_pct = ((exit_p - entry_p) / entry_p * 100.0) if entry_p > 0 else 0.0
-                        elapsed = (now - ((tracked or {}).get("entry_time") or now)).total_seconds() / 60.0
-                        record_live_trade_to_observatory(
-                            tsym=tsym,
-                            tracked=tracked or {},
-                            exit_price=exit_p,
-                            exit_reason="MANUAL / BROKER CLOSED",
-                            pnl_inr=realised_pnl,
-                            pnl_pct=pnl_pct,
-                            elapsed_mins=elapsed,
-                            net_qty=int((tracked or {}).get("quantity") or 1)
-                        )
+                is_mock_acct = "Mock" in broker.__class__.__name__ or getattr(broker, "is_mock", False)
+                positions = await asyncio.to_thread(broker.positions)
+                if not isinstance(positions, list):
                     continue
 
-                tracked = active_live_positions.get(pos_key)
-                entry_price = float((tracked or {}).get("entry_price") or pos.get("buyavgprice") or 0.0)
-                entry_time = (tracked or {}).get("entry_time") or now
-                if pos_key not in active_live_positions:
-                    # Resolve market regime from autonomous_state or simulation_engine
-                    detected_regime = autonomous_state.get("last_regime") or "NOMINAL"
-                    profile = get_hybrid_trailing_profile(detected_regime, sentiment_score=0.0, entry_price=entry_price)
-                    active_live_positions[pos_key] = {
-                        "account_id": acct_id,
-                        "account_name": acct_dict.get("name", acct_id),
-                        "tradingsymbol": tsym,
-                        "exchange": exch,
-                        "quantity": abs(net_qty),
-                        "entry_price": entry_price,
-                        "entry_time": entry_time,
-                        "peak_price": entry_price,
-                        "regime_profile": profile["regime_profile"],
-                        "stop_loss_pct": profile["stop_loss_pct"],
-                        "target_pct": profile["target_pct"],
-                        "breakeven_trigger_pct": profile["breakeven_trigger_pct"],
-                        "breakeven_lock_pct": profile["breakeven_lock_pct"],
-                        "stage1_trigger_pct": profile["stage1_trigger_pct"],
-                        "stage1_trail_gap": profile["stage1_trail_gap"],
-                        "stage2_trigger_pct": profile["stage2_trigger_pct"],
-                        "stage2_trail_gap": profile["stage2_trail_gap"],
-                        "stage3_trigger_pct": profile.get("stage3_trigger_pct", 75.0),
-                        "stage3_trail_gap": profile.get("stage3_trail_gap", 18.0),
-                        "max_hold_minutes": profile["max_hold_minutes"],
-                    }
-                    tracked = active_live_positions[pos_key]
-                    logger.info(f"📊 [LivePositionMonitor] Initialized {profile['regime_profile']} exit profile for [{acct_id}] {tsym}: Target +{profile['target_pct']}%, Breakeven @ +{profile['breakeven_trigger_pct']}%, Hold {profile['max_hold_minutes']}m")
+                for pos in positions:
+                    tsym = pos.get("tradingsymbol")
+                    net_qty = int(float(pos.get("netqty", 0) or 0))
+                    exch = pos.get("exchange", "NFO")
+                    pos_product = pos.get("producttype") or "INTRADAY"
+                    if not tsym:
+                        continue
 
-                ltp_val = float(pos.get("ltp") or 0.0)
-                if ltp_val <= 0.0:
-                    ltp_key = f"{exch}:{tsym}"
-                    ltp_res = await asyncio.to_thread(broker.ltp, ltp_key)
-                    ltp_val = float((ltp_res.get(ltp_key) or {}).get("last_price", 0.0) or 0.0)
+                    acct_pos_key = f"{acct_id}:{tsym}"
+                    pos_key = acct_pos_key if acct_pos_key in active_live_positions else (tsym if tsym in active_live_positions else acct_pos_key)
 
-                if entry_price <= 0.0 or ltp_val <= 0.0:
-                    continue
+                    # If a previously tracked position was closed on broker (manual or Exchange SL fill), record PnL and clean up
+                    if net_qty == 0:
+                        if pos_key in active_live_positions:
+                            tracked = active_live_positions.pop(pos_key, None)
+                            old_sl_id = (tracked or {}).get("exchange_sl_id")
+                            if old_sl_id and broker and hasattr(broker, "cancel_order"):
+                                try:
+                                    await asyncio.to_thread(broker.cancel_order, old_sl_id, "STOPLOSS")
+                                    logger.info(f"🛡️ [ExchangeSL] Cancelled Angel One SL {old_sl_id} on broker close.")
+                                except Exception as ce:
+                                    logger.debug(f"Exchange SL cancel on broker close (may already be filled): {ce}")
+                            realised_pnl = float(pos.get("realised") or pos.get("pnl") or 0.0)
+                            autonomous_state["last_trade_exit_at"] = now
+                            autonomous_state["last_trade_option_type"] = "PE" if "PE" in tsym.upper() else "CE"
+                            autonomous_state["last_trade_pnl_inr"] = realised_pnl
+                            if risk_engine and realised_pnl != 0.0:
+                                risk_engine.update_pnl(
+                                    realised_pnl,
+                                    trade_id=f"CLOSED_{acct_id}_{tsym}_{now.strftime('%Y%m%d')}",
+                                    account_id=acct_id
+                                )
+                            entry_p = float((tracked or {}).get("entry_price") or pos.get("buyavgprice") or 0.0)
+                            exit_p = float(pos.get("sellavgprice") or pos.get("ltp") or entry_p)
+                            pnl_pct = ((exit_p - entry_p) / entry_p * 100.0) if entry_p > 0 else 0.0
+                            elapsed = (now - _ensure_ist((tracked or {}).get("entry_time") or now)).total_seconds() / 60.0
+                            record_live_trade_to_observatory(
+                                tsym=tsym,
+                                tracked=tracked or {},
+                                exit_price=exit_p,
+                                exit_reason="EXCHANGE SL / BROKER CLOSED",
+                                pnl_inr=realised_pnl,
+                                pnl_pct=pnl_pct,
+                                elapsed_mins=elapsed,
+                                net_qty=int((tracked or {}).get("quantity") or 1)
+                            )
+                        continue
 
-                peak_price = float(tracked.get("peak_price") or entry_price)
-                if ltp_val > peak_price:
-                    peak_price = ltp_val
-                    tracked["peak_price"] = peak_price
+                    tracked = active_live_positions.get(pos_key)
+                    entry_price = float((tracked or {}).get("entry_price") or pos.get("buyavgprice") or pos.get("sellavgprice") or 0.0)
+                    entry_time = _ensure_ist((tracked or {}).get("entry_time") or now)
 
-                peak_pct = ((peak_price - entry_price) / entry_price) * 100.0 if net_qty > 0 else ((entry_price - peak_price) / entry_price) * 100.0
-                pnl_pct = ((ltp_val - entry_price) / entry_price) * 100.0 if net_qty > 0 else ((entry_price - ltp_val) / entry_price) * 100.0
-                pnl_inr = (ltp_val - entry_price) * net_qty
-                elapsed_mins = (now - entry_time).total_seconds() / 60.0
-
-                # Hybrid Dynamic Ratcheting Trailing Stop-Loss (Adaptive to Expansion vs Defense):
-                current_sl_pct = float(tracked.get("stop_loss_pct", -16.0))
-                be_trigger = float(tracked.get("breakeven_trigger_pct", 20.0))
-                be_lock = float(tracked.get("breakeven_lock_pct", 1.5))
-                st1_trigger = float(tracked.get("stage1_trigger_pct", 30.0))
-                st1_gap = float(tracked.get("stage1_trail_gap", 15.0))
-                st2_trigger = float(tracked.get("stage2_trigger_pct", 50.0))
-                st2_gap = float(tracked.get("stage2_trail_gap", 15.0))
-                st3_trigger = float(tracked.get("stage3_trigger_pct", 75.0))
-                st3_gap = float(tracked.get("stage3_trail_gap", 18.0))
-
-                # 1. Breakeven Lock: once position moves safely into the green
-                if peak_pct >= be_trigger and current_sl_pct < be_lock:
-                    current_sl_pct = be_lock
-                    tracked["stop_loss_pct"] = current_sl_pct
-                    logger.info(f"🔒 [LivePositionMonitor] Breakeven Lock activated for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
-
-                # 2. Stage 3 Mega-Gamma Trail (riding monster +20% to +50% moves)
-                if peak_pct >= st3_trigger:
-                    trail_sl_pct = round(peak_pct - st3_gap, 2)
-                    if trail_sl_pct > current_sl_pct:
-                        current_sl_pct = trail_sl_pct
-                        tracked["stop_loss_pct"] = current_sl_pct
-                        logger.info(f"⚡ [LivePositionMonitor] Stage-3 Mega-Gamma Trail raised for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
-                # 3. Stage 2 Super-Runner Trail (riding trending expansion moves)
-                elif peak_pct >= st2_trigger:
-                    trail_sl_pct = round(peak_pct - st2_gap, 2)
-                    if trail_sl_pct > current_sl_pct:
-                        current_sl_pct = trail_sl_pct
-                        tracked["stop_loss_pct"] = current_sl_pct
-                        logger.info(f"🚀 [LivePositionMonitor] Stage-2 Super-Runner Trailing SL raised for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
-                # 4. Stage 1 Runner Trail
-                elif peak_pct >= st1_trigger:
-                    trail_sl_pct = round(peak_pct - st1_gap, 2)
-                    if trail_sl_pct > current_sl_pct:
-                        current_sl_pct = trail_sl_pct
-                        tracked["stop_loss_pct"] = current_sl_pct
-                        logger.info(f"📈 [LivePositionMonitor] Stage-1 Trailing SL raised for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
-
-                exit_reason = None
-                if is_eod_squareoff:
-                    exit_reason = f"EOD AUTO SQUARE-OFF (15:20 IST) | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
-                elif pnl_pct <= current_sl_pct:
-                    exit_reason = f"STOP-LOSS / TRAILING-LOCK HIT ({pnl_pct:+.1f}% <= {current_sl_pct:+.1f}%) | PnL: ₹{pnl_inr:+.2f}"
-                elif pnl_pct >= tracked.get("target_pct", 30.0):
-                    exit_reason = f"TARGET HIT ({pnl_pct:+.1f}%) | PnL: ₹{pnl_inr:+.2f}"
-                elif elapsed_mins >= tracked.get("max_hold_minutes", 35):
-                    is_locked_in_profit = current_sl_pct >= be_lock
-                    if is_locked_in_profit and elapsed_mins < 90.0:
-                        logger.debug(f"🏃 [LivePositionMonitor] Runner Exemption active for [{acct_id}] {tsym} ({elapsed_mins:.1f}m): Locked at +{current_sl_pct:.2f}%. Continuing trail.")
-                    else:
-                        exit_reason = f"TIME-EXIT ({int(elapsed_mins)}m) | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
-
-                if exit_reason:
-                    exit_side = "SELL" if net_qty > 0 else "BUY"
-                    logger.warning(f"🛡️ [LivePositionMonitor] Exiting [{acct_id}] {exch}:{tsym} ({exit_side} x {abs(net_qty)}): {exit_reason}")
-                    from smart_execution import smart_execution_engine
-                    smart_execution_engine.set_broker(broker)
-                    smart_execution_engine.notifier = notifier
-                    exit_res = await smart_execution_engine.execute_smart_order(
-                        order_request={
+                    if pos_key not in active_live_positions:
+                        detected_regime = autonomous_state.get("last_regime") or "NOMINAL"
+                        profile = get_hybrid_trailing_profile(detected_regime, sentiment_score=0.0, entry_price=entry_price)
+                        active_live_positions[pos_key] = {
+                            "account_id": acct_id,
+                            "account_name": acct_dict.get("name", acct_id),
                             "tradingsymbol": tsym,
                             "exchange": exch,
-                            "transaction_type": exit_side,
+                            "product": pos_product,
                             "quantity": abs(net_qty),
-                            "product": "MIS",
-                            "target_price": ltp_val,
-                            "is_exit": True,
-                        },
-                        broker=broker,
-                        user_id=acct_id,
-                    )
-                    active_live_positions.pop(pos_key, None)
-                    autonomous_state["last_trade_exit_at"] = now
-                    autonomous_state["last_trade_option_type"] = "PE" if "PE" in tsym.upper() else "CE"
-                    autonomous_state["last_trade_pnl_inr"] = pnl_inr
-                    if risk_engine:
-                        risk_engine.update_pnl(pnl_inr, trade_id=f"EXIT_{acct_id}_{tsym}_{int(now.timestamp())}")
-                    record_live_trade_to_observatory(
-                        tsym=tsym,
-                        tracked=tracked,
-                        exit_price=ltp_val,
-                        exit_reason=exit_reason,
-                        pnl_inr=pnl_inr,
-                        pnl_pct=pnl_pct,
-                        elapsed_mins=elapsed_mins,
-                        net_qty=net_qty
-                    )
-                    notifier.notify_sync(
-                        f"🛡️ *Live Auto-Exit [{acct_dict.get('name', acct_id)}]* (`{tsym}`)\n"
-                        f"Reason: {exit_reason}\n"
-                        f"Exit Status: `{exit_res.get('status')}`"
-                    )
-    except Exception as e:
-        logger.debug(f"Live position monitor check error: {e}")
+                            "entry_price": entry_price,
+                            "entry_time": entry_time,
+                            "peak_price": entry_price,
+                            "regime_profile": profile["regime_profile"],
+                            "stop_loss_pct": profile["stop_loss_pct"],
+                            "target_1_pct": profile.get("target_1_pct", 24.0),
+                            "target_1_ratio": profile.get("target_1_ratio", 0.5),
+                            "target_1_scaled": False,
+                            "target_pct": profile["target_pct"],
+                            "breakeven_trigger_pct": profile["breakeven_trigger_pct"],
+                            "breakeven_lock_pct": profile["breakeven_lock_pct"],
+                            "stage1_trigger_pct": profile["stage1_trigger_pct"],
+                            "stage1_trail_gap": profile["stage1_trail_gap"],
+                            "stage2_trigger_pct": profile["stage2_trigger_pct"],
+                            "stage2_trail_gap": profile["stage2_trail_gap"],
+                            "stage3_trigger_pct": profile.get("stage3_trigger_pct", 75.0),
+                            "stage3_trail_gap": profile.get("stage3_trail_gap", 18.0),
+                            "max_hold_minutes": profile["max_hold_minutes"],
+                            "exchange_sl_id": None,
+                        }
+                        tracked = active_live_positions[pos_key]
+                        logger.info(f"📊 [LivePositionMonitor] Initialized {profile['regime_profile']} exit profile for [{acct_id}] {tsym}: Target-1 +{profile.get('target_1_pct', 24)}%, Runner +{profile['target_pct']}%, Breakeven @ +{profile['breakeven_trigger_pct']}%, Hold {profile['max_hold_minutes']}m")
+                    else:
+                        tracked["entry_time"] = entry_time
+                        tracked["product"] = pos_product
+
+                    # Ensure an Exchange-Native Stop-Loss (SL-L) is registered even if entry placement missed it
+                    if not tracked.get("exchange_sl_id") and not is_mock_acct and hasattr(broker, "place_stoploss_order") and entry_price > 0.0:
+                        sl_attempts = int(tracked.get("_sl_place_attempts", 0))
+                        if sl_attempts < 3:
+                            tracked["_sl_place_attempts"] = sl_attempts + 1
+                            try:
+                                init_sl_pct = float(tracked.get("stop_loss_pct", -15.0))
+                                init_sl_price = round(entry_price * (1 + init_sl_pct / 100.0), 2)
+                                sl_side = "SELL" if net_qty > 0 else "BUY"
+                                sl_id = await asyncio.to_thread(
+                                    broker.place_stoploss_order,
+                                    exchange=exch,
+                                    tradingsymbol=tsym,
+                                    transaction_type=sl_side,
+                                    quantity=abs(net_qty),
+                                    trigger_price=init_sl_price,
+                                    product=pos_product
+                                )
+                                if sl_id:
+                                    tracked["exchange_sl_id"] = sl_id
+                                    logger.info(f"🛡️ [ExchangeSL] Registered Angel One SL-L order [{acct_id}]: ID {sl_id} @ Trigger ₹{init_sl_price:.2f}")
+                            except Exception as sle:
+                                logger.warning(f"⚠️ [ExchangeSL] Failed to place Exchange SL for [{acct_id}] {tsym} (attempt {sl_attempts+1}): {sle}")
+
+                    # Low-latency price resolution: Check real-time WebSocket tick cache first before REST
+                    ltp_val = 0.0
+                    if hasattr(broker, "get_live_tick"):
+                        ltp_val = broker.get_live_tick(tsym)
+                    if ltp_val <= 0.0:
+                        ltp_val = float(pos.get("ltp") or 0.0)
+                    if ltp_val <= 0.0:
+                        ltp_key = f"{exch}:{tsym}"
+                        ltp_res = await asyncio.to_thread(broker.ltp, ltp_key)
+                        ltp_val = float((ltp_res.get(ltp_key) or {}).get("last_price", 0.0) or 0.0)
+
+                    if entry_price <= 0.0 or ltp_val <= 0.0:
+                        continue
+
+                    peak_price = float(tracked.get("peak_price") or entry_price)
+                    if (net_qty > 0 and ltp_val > peak_price) or (net_qty < 0 and ltp_val < peak_price):
+                        peak_price = ltp_val
+                        tracked["peak_price"] = peak_price
+
+                    peak_pct = ((peak_price - entry_price) / entry_price) * 100.0 if net_qty > 0 else ((entry_price - peak_price) / entry_price) * 100.0
+                    pnl_pct = ((ltp_val - entry_price) / entry_price) * 100.0 if net_qty > 0 else ((entry_price - ltp_val) / entry_price) * 100.0
+                    pnl_inr = (ltp_val - entry_price) * net_qty
+                    elapsed_mins = (now - entry_time).total_seconds() / 60.0
+
+                    # Hybrid Dynamic Ratcheting Trailing Stop-Loss
+                    current_sl_pct = float(tracked.get("stop_loss_pct", -16.0))
+                    prev_sl_pct = current_sl_pct
+                    be_trigger = float(tracked.get("breakeven_trigger_pct", 20.0))
+                    be_lock = float(tracked.get("breakeven_lock_pct", 2.0))
+                    st1_trigger = float(tracked.get("stage1_trigger_pct", 28.0))
+                    st1_gap = float(tracked.get("stage1_trail_gap", 12.0))
+                    st2_trigger = float(tracked.get("stage2_trigger_pct", 45.0))
+                    st2_gap = float(tracked.get("stage2_trail_gap", 15.0))
+                    st3_trigger = float(tracked.get("stage3_trigger_pct", 70.0))
+                    st3_gap = float(tracked.get("stage3_trail_gap", 18.0))
+
+                    if peak_pct >= be_trigger and current_sl_pct < be_lock:
+                        current_sl_pct = be_lock
+                        logger.info(f"🔒 [LivePositionMonitor] Breakeven Lock activated for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
+
+                    if peak_pct >= st3_trigger:
+                        trail_sl_pct = round(peak_pct - st3_gap, 2)
+                        if trail_sl_pct > current_sl_pct:
+                            current_sl_pct = trail_sl_pct
+                            logger.info(f"⚡ [LivePositionMonitor] Stage-3 Mega-Gamma Trail raised for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
+                    elif peak_pct >= st2_trigger:
+                        trail_sl_pct = round(peak_pct - st2_gap, 2)
+                        if trail_sl_pct > current_sl_pct:
+                            current_sl_pct = trail_sl_pct
+                            logger.info(f"🚀 [LivePositionMonitor] Stage-2 Super-Runner Trailing SL raised for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
+                    elif peak_pct >= st1_trigger:
+                        trail_sl_pct = round(peak_pct - st1_gap, 2)
+                        if trail_sl_pct > current_sl_pct:
+                            current_sl_pct = trail_sl_pct
+                            logger.info(f"📈 [LivePositionMonitor] Stage-1 Trailing SL raised for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
+
+                    async def _sync_exchange_sl(new_sl_pct_val: float, new_qty_val: int):
+                        sl_order_id = tracked.get("exchange_sl_id")
+                        if sl_order_id and hasattr(broker, "modify_order") and entry_price > 0:
+                            try:
+                                new_sl_price = max(0.10, round(round(entry_price * (1 + new_sl_pct_val / 100.0) / 0.05) * 0.05, 2))
+                                new_limit = max(0.05, round(round((new_sl_price * (0.975 if net_qty > 0 else 1.025)) / 0.05) * 0.05, 2))
+                                await asyncio.to_thread(
+                                    broker.modify_order,
+                                    order_id=sl_order_id,
+                                    price=new_limit,
+                                    trigger_price=new_sl_price,
+                                    quantity=new_qty_val,
+                                    variety="STOPLOSS",
+                                    order_type="STOPLOSS_LIMIT",
+                                    product=pos_product,
+                                    tradingsymbol=tsym,
+                                    exchange=exch
+                                )
+                                logger.info(f"🛡️ [ExchangeSL] Modified Angel One SL {sl_order_id} [{acct_id}] -> Qty={new_qty_val}, Trigger=₹{new_sl_price:.2f}")
+                            except Exception as mod_sle:
+                                logger.warning(f"⚠️ [ExchangeSL] Modify failed for {sl_order_id} [{acct_id}]: {mod_sle}")
+
+                    if current_sl_pct > prev_sl_pct:
+                        tracked["stop_loss_pct"] = current_sl_pct
+                        await _sync_exchange_sl(current_sl_pct, abs(net_qty))
+
+                    # 5. Staged Partial Profit Taking (Target 1 Scale-Out or 1-Lot Profit Lock)
+                    t1_pct = float(tracked.get("target_1_pct", 24.0))
+                    t1_ratio = float(tracked.get("target_1_ratio", 0.5))
+                    has_scaled = tracked.get("target_1_scaled", False)
+
+                    if pnl_pct >= t1_pct and not has_scaled:
+                        if hasattr(broker, "get_lot_size"):
+                            try:
+                                lot_sz = int(broker.get_lot_size(exch, tsym) or 1)
+                            except Exception:
+                                lot_sz = 1
+                        else:
+                            tsym_upper = tsym.upper()
+                            lot_sz = 30 if "BANKNIFTY" in tsym_upper else (60 if "FINNIFTY" in tsym_upper else (120 if "MIDC" in tsym_upper else 65))
+                        cur_qty = abs(net_qty)
+                        num_lots = cur_qty // lot_sz if lot_sz > 0 else cur_qty
+
+                        if num_lots >= 2:
+                            exit_lots = max(1, int(num_lots * t1_ratio))
+                            partial_qty = exit_lots * lot_sz
+                            exit_side = "SELL" if net_qty > 0 else "BUY"
+                            logger.info(f"🎯 [LivePositionMonitor] TARGET 1 (+{pnl_pct:.1f}% >= +{t1_pct:.1f}%): Scaling out {partial_qty} of {cur_qty} qty for [{acct_id}] {tsym}")
+
+                            from smart_execution import SmartExecutionEngine
+                            exec_eng = SmartExecutionEngine(broker=broker, notifier=notifier)
+                            part_res = await exec_eng.execute_smart_order(
+                                order_request={
+                                    "tradingsymbol": tsym,
+                                    "exchange": exch,
+                                    "transaction_type": exit_side,
+                                    "quantity": partial_qty,
+                                    "product": pos_product,
+                                    "target_price": ltp_val,
+                                    "is_exit": True,
+                                    "exit_urgency": "NORMAL",
+                                    "exit_reason": f"TARGET 1 SCALE-OUT (+{pnl_pct:.1f}%)"
+                                },
+                                broker=broker,
+                                user_id=acct_id,
+                            )
+                            if part_res.get("status") in ["COMPLETE", "FILLED", "MOCK_FILLED"]:
+                                scaled_qty = int(part_res.get("filled_quantity") or partial_qty)
+                                tracked["target_1_scaled"] = True
+                                tracked["quantity"] = max(0, cur_qty - scaled_qty)
+                                tracked["stop_loss_pct"] = max(current_sl_pct, be_lock)
+                                await _sync_exchange_sl(tracked["stop_loss_pct"], tracked["quantity"])
+                                fill_p = float(part_res.get("executed_price") or ltp_val)
+                                part_pnl_inr = (fill_p - entry_price) * scaled_qty * (1 if net_qty > 0 else -1)
+                                if risk_engine:
+                                    risk_engine.update_pnl(
+                                        part_pnl_inr,
+                                        trade_id=f"PART_{acct_id}_{tsym}_{int(now.timestamp())}",
+                                        account_id=acct_id
+                                    )
+                                await asyncio.to_thread(
+                                    notifier.notify_sync,
+                                    f"🎯 *Target 1 Scale-Out (50%) [{acct_dict.get('name', acct_id)}]* (`{tsym}`)\n"
+                                    f"• *Booked*: ₹{part_pnl_inr:+.2f} ({pnl_pct:+.1f}%)\n"
+                                    f"• *Sold*: {scaled_qty} Qty @ ₹{fill_p:.2f}\n"
+                                    f"• *Remaining Runner*: {tracked['quantity']} Qty with SL locked at +{tracked['stop_loss_pct']:+.1f}%"
+                                )
+                                continue
+                        else:
+                            single_lot_lock = 12.0 if "VOLATIL" in tracked.get("regime_profile", "") else 15.0
+                            if current_sl_pct < single_lot_lock:
+                                current_sl_pct = single_lot_lock
+                                tracked["stop_loss_pct"] = current_sl_pct
+                                tracked["target_1_scaled"] = True
+                                # Immediately sync ratcheted 1-lot profit-lock SL to Angel One Exchange SL
+                                await _sync_exchange_sl(current_sl_pct, abs(net_qty))
+                                logger.info(f"🎯 [LivePositionMonitor] Target 1 reached for 1-lot position [{acct_id}] {tsym}: Ratcheted Trailing SL & Exchange SL to +{single_lot_lock:.1f}%!")
+                                await asyncio.to_thread(
+                                    notifier.notify_sync,
+                                    f"🎯 *Target 1 Profit-Lock Activated [{acct_dict.get('name', acct_id)}]* (`{tsym}`)\n"
+                                    f"• *PnL Peak*: +{pnl_pct:+.1f}% (LTP: ₹{ltp_val:.2f})\n"
+                                    f"• *1-Lot Protection*: Trailing SL & Exchange SL raised to *+{single_lot_lock:.1f}%* (Guaranteed Green)!"
+                                )
+
+                    exit_reason = None
+                    exit_urgency = "NORMAL"
+                    if is_eod_squareoff:
+                        exit_reason = f"EOD AUTO SQUARE-OFF (15:20 IST) | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
+                        exit_urgency = "EMERGENCY"
+                    elif pnl_pct <= current_sl_pct:
+                        exit_reason = f"STOP-LOSS / TRAILING-LOCK HIT ({pnl_pct:+.1f}% <= {current_sl_pct:+.1f}%) | PnL: ₹{pnl_inr:+.2f}"
+                        exit_urgency = "EMERGENCY"
+                    elif pnl_pct >= tracked.get("target_pct", 30.0):
+                        exit_reason = f"RUNNER TARGET HIT ({pnl_pct:+.1f}%) | PnL: ₹{pnl_inr:+.2f}"
+                        exit_urgency = "NORMAL"
+                    elif elapsed_mins >= tracked.get("max_hold_minutes", 35):
+                        is_locked_in_profit = current_sl_pct >= be_lock
+                        if is_locked_in_profit and elapsed_mins < 90.0:
+                            logger.debug(f"🏃 [LivePositionMonitor] Runner Exemption active for [{acct_id}] {tsym} ({elapsed_mins:.1f}m): Locked at +{current_sl_pct:.2f}%. Continuing trail.")
+                        else:
+                            exit_reason = f"TIME-EXIT ({int(elapsed_mins)}m) | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
+                            exit_urgency = "NORMAL"
+
+                    # 6. Institutional GEX Wall-Aware Structural Exits (Check BANK/FIN/MID before NIFTY!)
+                    if not exit_reason and pnl_pct >= 18.0:
+                        try:
+                            from gex_engine import gex_engine
+                            gex_ana = getattr(gex_engine, "last_analysis", None) or {}
+                            c_wall = float(gex_ana.get("call_wall", 0.0) or 0.0)
+                            p_wall = float(gex_ana.get("put_wall", 0.0) or 0.0)
+                            spot_ref = float(pos.get("spot") or autonomous_state.get("last_spot") or 0.0)
+                            if spot_ref <= 0.0 and hasattr(broker, "ltp"):
+                                t_up = tsym.upper()
+                                if "BANK" in t_up:
+                                    b_idx = "NSE:BANKNIFTY"
+                                elif "FIN" in t_up:
+                                    b_idx = "NSE:FINNIFTY"
+                                elif "MID" in t_up:
+                                    b_idx = "NSE:MIDCPNIFTY"
+                                elif "NIFTY" in t_up:
+                                    b_idx = "NSE:NIFTY"
+                                else:
+                                    b_idx = ""
+                                if b_idx:
+                                    s_hit = await asyncio.to_thread(broker.ltp, b_idx)
+                                    spot_ref = float((s_hit.get(b_idx) or {}).get("last_price", 0.0) or 0.0)
+
+                            if spot_ref > 0.0:
+                                is_ce = "CE" in tsym.upper()
+                                is_pe = "PE" in tsym.upper()
+                                if is_ce and c_wall > 0.0 and (spot_ref >= c_wall - 12.0):
+                                    exit_reason = f"GEX CALL WALL RESISTANCE REACHED ({int(c_wall)}) | Spot {spot_ref:.1f} | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
+                                    exit_urgency = "NORMAL"
+                                elif is_pe and p_wall > 0.0 and (spot_ref <= p_wall + 12.0):
+                                    exit_reason = f"GEX PUT WALL SUPPORT REACHED ({int(p_wall)}) | Spot {spot_ref:.1f} | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
+                                    exit_urgency = "NORMAL"
+                        except Exception as gex_err:
+                            logger.debug(f"GEX structural exit check non-fatal: {gex_err}")
+
+                    if exit_reason:
+                        # Cancel pending exchange SL order AND re-verify open netqty so we NEVER double-sell!
+                        old_sl_id = tracked.get("exchange_sl_id")
+                        if old_sl_id and hasattr(broker, "cancel_order"):
+                            try:
+                                await asyncio.to_thread(broker.cancel_order, old_sl_id, "STOPLOSS")
+                                logger.info(f"🛡️ [ExchangeSL] Cancelled Angel One SL {old_sl_id} before software exit.")
+                                tracked["exchange_sl_id"] = None
+                                await asyncio.sleep(0.35)
+                                # Verify position wasn't already closed by the SL firing right before cancel
+                                if not is_mock_acct:
+                                    fresh_positions = await asyncio.to_thread(broker.positions)
+                                    for fp in (fresh_positions or []):
+                                        if fp.get("tradingsymbol") == tsym:
+                                            fresh_qty = int(float(fp.get("netqty", 0) or 0))
+                                            if fresh_qty == 0:
+                                                logger.warning(f"🛡️ [LivePositionMonitor] Position {tsym} [{acct_id}] already squared off by Exchange SL during cancel — aborting duplicate exit!")
+                                                active_live_positions.pop(pos_key, None)
+                                                realised_pnl = float(fp.get("realised") or fp.get("pnl") or pnl_inr)
+                                                autonomous_state["last_trade_exit_at"] = now
+                                                autonomous_state["last_trade_option_type"] = "PE" if "PE" in tsym.upper() else "CE"
+                                                autonomous_state["last_trade_pnl_inr"] = realised_pnl
+                                                if risk_engine:
+                                                    risk_engine.update_pnl(realised_pnl, trade_id=f"SLFILL_{acct_id}_{tsym}_{int(now.timestamp())}", account_id=acct_id)
+                                                exit_reason = None
+                                                break
+                                            else:
+                                                net_qty = fresh_qty
+                            except Exception as c_err:
+                                logger.warning(f"⚠️ [ExchangeSL] Cancel check error for {old_sl_id} [{acct_id}]: {c_err}")
+
+                        if not exit_reason:
+                            continue
+
+                        exit_side = "SELL" if net_qty > 0 else "BUY"
+                        logger.warning(f"🛡️ [LivePositionMonitor] Exiting [{acct_id}] {exch}:{tsym} ({exit_side} x {abs(net_qty)}, Product: {pos_product}): {exit_reason} (Urgency: {exit_urgency})")
+                        from smart_execution import SmartExecutionEngine
+                        exec_eng = SmartExecutionEngine(broker=broker, notifier=notifier)
+                        exit_res = await exec_eng.execute_smart_order(
+                            order_request={
+                                "tradingsymbol": tsym,
+                                "exchange": exch,
+                                "transaction_type": exit_side,
+                                "quantity": abs(net_qty),
+                                "product": pos_product,
+                                "target_price": ltp_val,
+                                "is_exit": True,
+                                "exit_urgency": exit_urgency,
+                                "exit_reason": exit_reason,
+                            },
+                            broker=broker,
+                            user_id=acct_id,
+                        )
+                        exit_status = str(exit_res.get("status") or "").upper()
+                        if exit_status in ("COMPLETE", "FILLED", "MOCK_FILLED"):
+                            fill_exit_p = float(exit_res.get("executed_price") or ltp_val)
+                            real_pnl_inr = (fill_exit_p - entry_price) * net_qty
+                            real_pnl_pct = ((fill_exit_p - entry_price) / entry_price * 100.0) if (entry_price > 0 and net_qty > 0) else pnl_pct
+                            active_live_positions.pop(pos_key, None)
+                            autonomous_state["last_trade_exit_at"] = now
+                            autonomous_state["last_trade_option_type"] = "PE" if "PE" in tsym.upper() else "CE"
+                            autonomous_state["last_trade_pnl_inr"] = real_pnl_inr
+                            if risk_engine:
+                                risk_engine.update_pnl(
+                                    real_pnl_inr,
+                                    trade_id=f"EXIT_{acct_id}_{tsym}_{int(now.timestamp())}",
+                                    account_id=acct_id
+                                )
+                            record_live_trade_to_observatory(
+                                tsym=tsym,
+                                tracked=tracked,
+                                exit_price=fill_exit_p,
+                                exit_reason=exit_reason,
+                                pnl_inr=real_pnl_inr,
+                                pnl_pct=real_pnl_pct,
+                                elapsed_mins=elapsed_mins,
+                                net_qty=net_qty
+                            )
+                            await asyncio.to_thread(
+                                notifier.notify_sync,
+                                f"🛡️ *Live Auto-Exit [{acct_dict.get('name', acct_id)}]* (`{tsym}`)\n"
+                                f"Reason: {exit_reason}\n"
+                                f"Exit Fill: `₹{fill_exit_p:.2f}` | Realized: `₹{real_pnl_inr:+.2f}` | Status: `{exit_status}`"
+                            )
+                        else:
+                            # CRITICAL: Do NOT pop active_live_positions if exit failed — keep retrying every 3s & alert immediately!
+                            logger.error(f"🚨 [LivePositionMonitor] EXIT FAILED for [{acct_id}] {tsym} (status={exit_status}) — retaining position in active monitor for immediate retry!")
+                            await asyncio.to_thread(
+                                notifier.notify_sync,
+                                f"🚨 *CRITICAL: LIVE EXIT FAILED [{acct_dict.get('name', acct_id)}]* (`{tsym}`)\n"
+                                f"• *Status*: `{exit_status}` | *Error*: `{exit_res.get('error', 'Check Angel One app')}`\n"
+                                f"• *Action*: Retrying automatically on next 3s tick. Verify position in Angel One!"
+                            )
+        except Exception as e:
+            logger.exception(f"🚨 Live position monitor check CRITICAL error: {e}")
 
 def get_daily_fno_basket() -> List[tuple]:
     """
@@ -742,7 +1027,7 @@ async def run_autonomous_trading():
             if getattr(config, "TRADING_MODE", "MANUAL").upper() != "AUTO":
                 autonomous_state["last_status"] = "PAUSED_MANUAL_MODE"
                 autonomous_state["last_reason"] = "TRADING_MODE is MANUAL (monitoring open positions only)"
-                await asyncio.sleep(30)
+                await asyncio.sleep(3 if active_live_positions else 30)
                 continue
             
             fno_basket = get_daily_fno_basket()
@@ -750,12 +1035,12 @@ async def run_autonomous_trading():
             mode = "LIVE" if config.ENV == "LIVE" else "PAPER"
             res = {"status": "HOLD", "reason": "No high-conviction signal across F&O basket"}
             for scan_sym, default_qty, name in fno_basket:
-                res = await execute_autopilot(symbol=scan_sym, quantity=default_qty, mode=mode, greedy=False)
+                res = await _execute_autopilot_core(symbol=scan_sym, quantity=default_qty, mode=mode, greedy=False)
                 if res.get("status") in ("EXECUTED", "SKIPPED_DUPLICATE_POSITION", "RISK_REJECTED"):
                     logger.info(f"⚡ [F&O Basket] Executed trade in {name} ({scan_sym}) x {default_qty} qty")
                     break
             status = res.get("status", "UNKNOWN")
-            autonomous_state["last_cycle_at"] = datetime.now().isoformat()
+            autonomous_state["last_cycle_at"] = get_ist_now().isoformat()
             autonomous_state["last_signal"] = res.get("signal") or (res.get("analysis") or {}).get("final_signal", "HOLD")
             autonomous_state["last_regime"] = (res.get("analysis") or {}).get("regime") or "NOMINAL"
             autonomous_state["last_status"] = status
@@ -770,9 +1055,9 @@ async def run_autonomous_trading():
             else:
                 logger.debug(f"Autonomous cycle ran, signal: {status}")
             
-            # Run every 60 seconds autonomously during market hours, or 5 seconds if actively holding a live position
+            # Run every 60 seconds autonomously during market hours, or 3 seconds if actively holding a live position
             if active_live_positions:
-                await asyncio.sleep(5)
+                await asyncio.sleep(3)
             else:
                 await asyncio.sleep(60)
             
@@ -953,24 +1238,27 @@ async def cloud_autonomous_pulse(trigger_cycle: bool = False):
             is_stale = True
             if last_ts_str:
                 try:
-                    last_dt = datetime.fromisoformat(last_ts_str)
+                    last_dt = _ensure_ist(last_ts_str)
                     is_stale = (now - last_dt).total_seconds() > 90
                 except Exception:
                     is_stale = True
             if (trigger_cycle or is_stale) and getattr(config, "TRADING_MODE", "MANUAL").upper() == "AUTO":
-                mode = "LIVE" if config.ENV == "LIVE" else "PAPER"
-                fno_basket = get_daily_fno_basket()
-                triggered_result = {"status": "HOLD", "reason": "No high-conviction signal across F&O basket"}
-                for scan_sym, default_qty, name in fno_basket:
-                    triggered_result = await execute_autopilot(symbol=scan_sym, quantity=default_qty, mode=mode, greedy=False)
-                    if triggered_result.get("status") in ("EXECUTED", "SKIPPED_DUPLICATE_POSITION", "RISK_REJECTED"):
-                        logger.info(f"⚡ [Pulse F&O Basket] Executed trade in {name} ({scan_sym}) x {default_qty} qty")
-                        break
-                autonomous_state["last_cycle_at"] = datetime.now().isoformat()
-                autonomous_state["last_signal"] = triggered_result.get("signal") or (triggered_result.get("analysis") or {}).get("final_signal", "HOLD")
-                autonomous_state["last_status"] = triggered_result.get("status", "UNKNOWN")
-                autonomous_state["last_reason"] = triggered_result.get("reason") or f"Status: {triggered_result.get('status')}"
-                autonomous_state["cycles_today"] = int(autonomous_state.get("cycles_today", 0)) + 1
+                if _autopilot_exec_lock.locked():
+                    triggered_result = {"status": "SKIPPED_LOCK_BUSY", "reason": "Autopilot scan already in progress."}
+                else:
+                    mode = "LIVE" if config.ENV == "LIVE" else "PAPER"
+                    fno_basket = get_daily_fno_basket()
+                    triggered_result = {"status": "HOLD", "reason": "No high-conviction signal across F&O basket"}
+                    for scan_sym, default_qty, name in fno_basket:
+                        triggered_result = await _execute_autopilot_core(symbol=scan_sym, quantity=default_qty, mode=mode, greedy=False)
+                        if triggered_result.get("status") in ("EXECUTED", "SKIPPED_DUPLICATE_POSITION", "RISK_REJECTED"):
+                            logger.info(f"⚡ [Pulse F&O Basket] Executed trade in {name} ({scan_sym}) x {default_qty} qty")
+                            break
+                    autonomous_state["last_cycle_at"] = get_ist_now().isoformat()
+                    autonomous_state["last_signal"] = triggered_result.get("signal") or (triggered_result.get("analysis") or {}).get("final_signal", "HOLD")
+                    autonomous_state["last_status"] = triggered_result.get("status", "UNKNOWN")
+                    autonomous_state["last_reason"] = triggered_result.get("reason") or f"Status: {triggered_result.get('status')}"
+                    autonomous_state["cycles_today"] = int(autonomous_state.get("cycles_today", 0)) + 1
         except Exception as ce:
             logger.warning(f"Cloud pulse cycle trigger warning: {ce}")
 
@@ -1311,32 +1599,35 @@ async def place_smart_order(order_data: Dict = Body(...), user: dict = Depends(g
         return {"status": "REJECTED", "reason": validation["reason"]}
 
     try:
-        from smart_execution import smart_execution_engine
-        broker = get_broker_client(user_id)
-        smart_execution_engine.set_broker(broker)
-        smart_execution_engine.notifier = notifier
+        from smart_execution import SmartExecutionEngine
+        broker = await asyncio.to_thread(get_broker_client, user_id)
+        exec_eng = SmartExecutionEngine(broker=broker, notifier=notifier)
         
-        telemetry = await smart_execution_engine.execute_smart_order(
+        telemetry = await exec_eng.execute_smart_order(
             order_request=order_data,
             broker=broker,
             user_id=user_id
         )
         
-        if telemetry.get("status") in ["COMPLETE", "FILLED", "MOCK_FILLED"]:
+        if telemetry.get("status") in ["COMPLETE", "FILLED", "PARTIAL_FILL", "MOCK_FILLED"]:
             fill_p = float(telemetry.get("executed_price") or 0.0)
             slip_pts = telemetry.get("slippage_pts", 0.0)
             slip_inr = telemetry.get("slippage_inr", 0.0)
+            filled_qty = int(telemetry.get("filled_quantity") or order_data.get("quantity", 1) or 1)
             tsym = order_data.get("tradingsymbol", "")
             if tsym and not order_data.get("is_exit"):
                 active_live_positions[tsym] = {
                     "tradingsymbol": tsym,
                     "exchange": order_data.get("exchange", "NFO"),
-                    "quantity": int(order_data.get("quantity", 1) or 1),
+                    "product": order_data.get("product", "INTRADAY"),
+                    "quantity": filled_qty,
                     "entry_price": fill_p,
-                    "entry_time": datetime.now(),
+                    "entry_time": get_ist_now(),
+                    "peak_price": fill_p,
                     "stop_loss_pct": float(order_data.get("stop_loss_pct", -15.0)),
                     "target_pct": float(order_data.get("target_pct", 25.0)),
                     "max_hold_minutes": int(order_data.get("max_hold_minutes", 15)),
+                    "exchange_sl_id": None,
                 }
             msg = (f"🎯 *Smart Order Filled ({user_id})*\n"
                    f"Symbol: `{order_data.get('tradingsymbol')}`\n"
@@ -1500,9 +1791,9 @@ async def get_execution_audit_log():
 
 
 @app.post("/api/risk/circuit-breaker")
-async def toggle_circuit_breaker(active: bool = Body(...), reason: str = Body("Manual trigger")):
+async def toggle_circuit_breaker(active: bool = Body(...), reason: str = Body("Manual trigger"), user: dict = Depends(verify_owner)):
     """
-    Toggles the trading circuit breaker.
+    Toggles the trading circuit breaker (owner-protected).
     """
     status = risk_engine.trigger_circuit_breaker(active, reason)
     return status
@@ -3590,14 +3881,14 @@ async def get_settings(user: dict = Depends(get_current_user)):
     else:
         is_live_connected = False
 
-    # IP Protection: Mask credentials if not owner
-    is_owner = user.get("email") == config.OWNER_EMAIL
-    
+    # IP Protection & Secret Hygiene: NEVER return raw passwords, API keys, TOTP secrets, or bot tokens over HTTP
+    is_owner = bool(user.get("is_owner") or user.get("is_local_operator") or (user.get("email") or "").lower() == (config.OWNER_EMAIL or "").lower())
+
     masked_creds = {
-        "angel_client_id": settings.get("ANGEL_CLIENT_ID", config.ANGEL_CLIENT_ID) if is_owner else "RESTRICTED",
-        "angel_api_key": settings.get("ANGEL_API_KEY", config.ANGEL_API_KEY) if is_owner else "RESTRICTED",
-        "angel_totp_key": settings.get("ANGEL_TOTP_KEY", config.ANGEL_TOTP_KEY) if is_owner else "RESTRICTED",
-        "angel_password": settings.get("ANGEL_PASSWORD", config.ANGEL_PASSWORD) if is_owner else "RESTRICTED"
+        "angel_client_id": (settings.get("ANGEL_CLIENT_ID") or config.ANGEL_CLIENT_ID) if is_owner else "RESTRICTED",
+        "angel_api_key": _mask_secret(settings.get("ANGEL_API_KEY") or config.ANGEL_API_KEY) if is_owner else "RESTRICTED",
+        "angel_totp_key": _mask_secret(settings.get("ANGEL_TOTP_KEY") or config.ANGEL_TOTP_KEY) if is_owner else "RESTRICTED",
+        "angel_password": "••••" if (is_owner and (settings.get("ANGEL_PASSWORD") or config.ANGEL_PASSWORD)) else ("RESTRICTED" if not is_owner else ""),
     }
 
     return {
@@ -3611,12 +3902,12 @@ async def get_settings(user: dict = Depends(get_current_user)):
         "broker_status": profile.get("status", "UNKNOWN"),
         "angel_credentials": masked_creds,
         "whatsapp_credentials": {
-            "whatsapp_phone": settings.get("WHATSAPP_PHONE", config.WHATSAPP_PHONE) if is_owner else "RESTRICTED",
-            "whatsapp_api_key": settings.get("WHATSAPP_API_KEY", config.WHATSAPP_API_KEY) if is_owner else "RESTRICTED"
+            "whatsapp_phone": _mask_secret(settings.get("WHATSAPP_PHONE") or config.WHATSAPP_PHONE) if is_owner else "RESTRICTED",
+            "whatsapp_api_key": _mask_secret(settings.get("WHATSAPP_API_KEY") or config.WHATSAPP_API_KEY) if is_owner else "RESTRICTED"
         },
         "telegram_credentials": {
-            "telegram_bot_token": settings.get("TELEGRAM_BOT_TOKEN", config.TELEGRAM_BOT_TOKEN) if is_owner else "RESTRICTED",
-            "telegram_chat_id": settings.get("TELEGRAM_CHAT_ID", config.TELEGRAM_CHAT_ID) if is_owner else "RESTRICTED"
+            "telegram_bot_token": _mask_secret(settings.get("TELEGRAM_BOT_TOKEN") or config.TELEGRAM_BOT_TOKEN) if is_owner else "RESTRICTED",
+            "telegram_chat_id": (settings.get("TELEGRAM_CHAT_ID") or config.TELEGRAM_CHAT_ID) if is_owner else "RESTRICTED"
         },
         "mode": config.TRADING_MODE,
         "serverLatency": f"ONLINE | IP: {user_broker.clientPublicIP}" if hasattr(user_broker, 'clientPublicIP') else "ONLINE"
@@ -3852,29 +4143,62 @@ async def remove_trusted_ip(ip_address: str = Body(..., embed=True), user: dict 
     return {"status": "success", "message": f"Removed {ip_address} from trusted IPs"}
 
 @app.post("/api/broker/emergency")
-async def trigger_emergency(request: Request, user: dict = Depends(get_current_user)):
+async def trigger_emergency(request: Request, user: dict = Depends(verify_owner)):
     """
-    MANUAL KILL SWITCH Endpoint.
+    MULTI-ACCOUNT EMERGENCY KILL SWITCH Endpoint:
+    1. Immediately engages Kill Switch + Circuit Breaker + MANUAL mode.
+    2. Liquidates ALL open positions and cancels ALL pending orders (including STOPLOSS)
+       across ALL active Angel One accounts in parallel.
     """
     logger.critical(f"🚨 EMERGENCY KILL SWITCH TRIGGERED BY {user.get('uid')} 🚨")
-    global kite
-    if hasattr(kite, 'liquidate_all_positions'):
-        success = kite.liquidate_all_positions()
-        if success:
-            # Revert to Manual Mode automatically
-            config.TRADING_MODE = "MANUAL"
-            config.save()
-            return {"status": "success", "message": "EMERGENCY LIQUIDATION COMPLETE", "mode": "MANUAL"}
-        else:
-            raise HTTPException(status_code=500, detail="Liquidation Failed")
-    
-    # Fallback if method doesn't exist but it's mock
+    config.TRADING_MODE = "MANUAL"
+    config.save()
+
+    if risk_engine:
+        risk_engine.kill_switch.activate(f"Emergency API Trigger by {user.get('uid')}")
+        risk_engine.trigger_circuit_breaker(True, "Emergency Liquidation Trigger")
+
     if config.ENV == "MOCK":
-        config.TRADING_MODE = "MANUAL"
-        config.save()
+        active_live_positions.clear()
         return {"status": "success", "message": "MOCK EMERGENCY: Positions simulated cleared.", "mode": "MANUAL"}
-        
-    raise HTTPException(status_code=400, detail="Emergency Protocol not supported for current broker")
+
+    active_clients = await asyncio.to_thread(get_all_active_broker_clients)
+    if not active_clients:
+        raise HTTPException(status_code=400, detail="No active broker clients found for emergency liquidation")
+
+    async def _liq_account(acct_id, broker, acct_dict):
+        acct_name = acct_dict.get("name", acct_id)
+        if not broker or not hasattr(broker, "liquidate_all_positions"):
+            return {"account_id": acct_id, "account_name": acct_name, "success": False, "error": "Unsupported broker"}
+        try:
+            ok = await asyncio.to_thread(broker.liquidate_all_positions)
+            if ok:
+                for k in [k for k in list(active_live_positions.keys()) if k.startswith(f"{acct_id}:")]:
+                    active_live_positions.pop(k, None)
+            return {"account_id": acct_id, "account_name": acct_name, "success": bool(ok)}
+        except Exception as e:
+            return {"account_id": acct_id, "account_name": acct_name, "success": False, "error": str(e)}
+
+    results = await asyncio.gather(
+        *[_liq_account(aid, brk, ad) for aid, brk, ad in active_clients]
+    )
+    all_succeeded = all(r.get("success") for r in results)
+    summary_lines = [
+        f"• *{r['account_name']}* (`{r['account_id']}`): {'✅ SQUARED OFF' if r['success'] else '❌ FAILED'}"
+        for r in results
+    ]
+    await asyncio.to_thread(
+        notifier.notify_sync,
+        "🚨 *EMERGENCY MULTI-ACCOUNT LIQUIDATION*\n" + "\n".join(summary_lines)
+    )
+    if not all_succeeded:
+        raise HTTPException(status_code=500, detail={"message": "Partial or failed liquidation", "accounts": results})
+    return {
+        "status": "success",
+        "message": "EMERGENCY LIQUIDATION COMPLETE ACROSS ALL ACCOUNTS",
+        "mode": "MANUAL",
+        "accounts": results,
+    }
 
 @app.post("/api/auth/logout")
 async def logout_user():
@@ -3955,12 +4279,36 @@ async def execute_autopilot(
     symbol: str = Body(...), 
     quantity: int = Body(1),
     mode: str = Body("LIVE", embed=True),
-    greedy: bool = Body(False, embed=True)
+    greedy: bool = Body(False, embed=True),
+    user: dict = Depends(verify_owner)
+):
+    """
+    Owner-protected HTTP entry point for autopilot execution.
+    """
+    return await _execute_autopilot_core(symbol=symbol, quantity=quantity, mode=mode, greedy=greedy)
+
+async def _execute_autopilot_core(
+    symbol: str,
+    quantity: int = 1,
+    mode: str = "LIVE",
+    greedy: bool = False
 ):
     """
     Expert-level execution: Only triggers an order if Sentiment + AI Technical signals match.
-    Supports 'LIVE' (Broker) and 'PAPER' (Simulation) modes.
+    Guarded by _autopilot_exec_lock so /api/cloud/pulse and run_autonomous_trading never double-fire orders.
     """
+    if _autopilot_exec_lock.locked():
+        return {"status": "SKIPPED_LOCK_BUSY", "reason": "Autopilot execution already in progress."}
+
+    async with _autopilot_exec_lock:
+        return await _execute_autopilot_locked(symbol=symbol, quantity=quantity, mode=mode, greedy=greedy)
+
+async def _execute_autopilot_locked(
+    symbol: str,
+    quantity: int = 1,
+    mode: str = "LIVE",
+    greedy: bool = False
+):
     # 1. Run Intelligence Analysis
     try:
         raw_analysis = await asyncio.to_thread(intelligence.run_analysis, symbol, greedy=greedy)
@@ -3972,7 +4320,7 @@ async def execute_autopilot(
 
     # 1b. Intraday 5-Minute Sniper Confluence Fallback during Market Hours
     # If the Daily Swing model returns HOLD, evaluate today's live 5m EMA9/EMA21/VWAP/RSI/MACD confluence
-    if signal == "HOLD" and simulation_engine and simulation_engine.is_trading_day(datetime.now()):
+    if signal == "HOLD" and simulation_engine and simulation_engine.is_trading_day(get_ist_now()):
         try:
             intra_eval = await asyncio.to_thread(simulation_engine.evaluate_live_intraday_signal, symbol)
             intra_action = intra_eval.get("signal", "HOLD")
@@ -4245,10 +4593,10 @@ async def execute_autopilot(
 
     # LIVE / MOCK BROKER EXECUTION
     # 3a. Stale Market Data Gate: never fire live orders if today's 5m candle feed is stale/closed
-    if not simulation_engine.is_trading_day(datetime.now()):
+    if not simulation_engine.is_trading_day(get_ist_now()):
         return {
             "status": "MARKET_CLOSED_HOLIDAY",
-            "reason": f"Market is closed today ({datetime.now().strftime('%Y-%m-%d')} NSE holiday/weekend).",
+            "reason": f"Market is closed today ({get_ist_now().strftime('%Y-%m-%d')} NSE holiday/weekend).",
             "analysis": analysis,
         }
 
@@ -4503,25 +4851,36 @@ async def execute_autopilot(
 
         async def _execute_single_account(acct_id, b_client, acct_dict):
             acct_name = acct_dict.get("name", acct_id)
+            acct_is_mock = b_client is None or "Mock" in b_client.__class__.__name__ or getattr(b_client, "is_mock", False)
             active_syms = set()
-            if not is_mock_broker and hasattr(b_client, "positions"):
+            if not acct_is_mock and hasattr(b_client, "positions"):
                 try:
                     live_pos = await asyncio.to_thread(b_client.positions)
-                    active_syms = {p.get("tradingsymbol") for p in (live_pos or []) if int(p.get("netqty", 0) or 0) != 0}
+                    active_syms = {p.get("tradingsymbol") for p in (live_pos or []) if int(float(p.get("netqty", 0) or 0)) != 0}
                     if resolved_symbol in active_syms or target_symbol in active_syms:
                         logger.info(f"⏭️ [Autopilot Copy-Trade] Account {acct_name} ({acct_id}) already holds {resolved_symbol}. Skipping duplicate.")
                         return {"status": "SKIPPED", "account_id": acct_id, "account_name": acct_name, "reason": "DUPLICATE_POSITION"}
                 except Exception as pe:
-                    logger.debug(f"Positions check for account {acct_id}: {pe}")
+                    logger.warning(f"⚠️ [Autopilot Copy-Trade] Positions check failed for account {acct_id}: {pe}")
 
             acct_cash = 0.0
-            if not is_mock_broker and hasattr(b_client, "get_funds"):
+            funds_ok = acct_is_mock
+            if not acct_is_mock and hasattr(b_client, "get_funds"):
                 try:
                     f_info = await asyncio.to_thread(b_client.get_funds)
                     if isinstance(f_info, dict) and f_info.get("status"):
                         acct_cash = float(f_info.get("availablecash") or 0.0)
-                except Exception:
-                    pass
+                        funds_ok = True
+                except Exception as fe:
+                    logger.warning(f"⚠️ [Autopilot Copy-Trade] get_funds failed for {acct_name} ({acct_id}): {fe}")
+
+            # Fail closed in LIVE mode if RMS funds could not be verified (never inherit primary account lot size!)
+            if not acct_is_mock and (not funds_ok or acct_cash <= 0.0):
+                logger.warning(f"🛑 [Autopilot Copy-Trade] Skipping {acct_name} ({acct_id}): live RMS funds unavailable or ₹0.00.")
+                return {"status": "SKIPPED", "account_id": acct_id, "account_name": acct_name, "reason": "FUNDS_UNAVAILABLE"}
+
+            if risk_engine and acct_cash > 0:
+                risk_engine.sync_account_capital(acct_id, acct_cash)
 
             acct_lots = 1
             sizing_res = {}
@@ -4560,7 +4919,7 @@ async def execute_autopilot(
                 "exchange": target_exchange,
                 "product": "MIS",
                 "price": ltp_val,
-                "require_live_price": not is_mock_broker,
+                "require_live_price": not acct_is_mock,
                 "open_positions_count": len(active_syms),
                 "confidence": conf,
                 "is_high_conviction": conf >= 75.0,
@@ -4579,17 +4938,57 @@ async def execute_autopilot(
                     broker=b_client,
                     user_id=acct_id
                 )
-                exec_status = telemetry.get("status", "ERROR")
-                if exec_status in ["COMPLETE", "FILLED", "MOCK_FILLED"]:
+                exec_status = str(telemetry.get("status") or "ERROR").upper()
+                if exec_status in ["COMPLETE", "FILLED", "PARTIAL_FILL", "MOCK_FILLED"]:
                     fill_price = float(telemetry.get("executed_price") or ltp_val or 0.0)
+                    actual_filled_qty = int(telemetry.get("filled_quantity") or acct_quantity)
+                    if actual_filled_qty <= 0:
+                        actual_filled_qty = acct_quantity
+
+                    detected_regime = analysis.get("regime") or autonomous_state.get("last_regime") or "NOMINAL"
+                    sent_score = float((analysis.get("model_scores") or {}).get("sentiment") or 0.0)
+                    tech_score = float((analysis.get("model_scores") or {}).get("technical") or 0.0)
+                    profile = get_hybrid_trailing_profile(
+                        detected_regime,
+                        sentiment_score=sent_score,
+                        confidence=float(analysis.get("confidence") or 0.0),
+                        technical_score=tech_score,
+                        spot_atr=float(analysis.get("spot_atr") or 0.0),
+                        entry_price=fill_price
+                    )
+
+                    # CRITICAL P0-2 FIX: Immediately place Exchange-Native Stop-Loss (SL-L) on Angel One right after entry fill
+                    exchange_sl_id = None
+                    if not acct_is_mock and hasattr(b_client, "place_stoploss_order") and fill_price > 0.0:
+                        try:
+                            init_sl_price = max(0.10, round(round(fill_price * (1 + profile["stop_loss_pct"] / 100.0) / 0.05) * 0.05, 2))
+                            sl_side = "SELL" if tx_type == "BUY" else "BUY"
+                            exchange_sl_id = await asyncio.to_thread(
+                                b_client.place_stoploss_order,
+                                exchange=target_exchange,
+                                tradingsymbol=resolved_symbol,
+                                transaction_type=sl_side,
+                                quantity=actual_filled_qty,
+                                trigger_price=init_sl_price,
+                                product="INTRADAY"
+                            )
+                            logger.info(
+                                f"🛡️ [ExchangeSL] Registered immediate Angel One SL-L [{acct_name}]: "
+                                f"ID {exchange_sl_id} @ Trigger ₹{init_sl_price:.2f} (SL {profile['stop_loss_pct']}%)"
+                            )
+                        except Exception as sle:
+                            logger.error(f"🚨 [ExchangeSL] Immediate SL placement failed for [{acct_name}] {resolved_symbol}: {sle}")
+
                     return {
                         "status": "FILLED",
                         "account_id": acct_id,
                         "account_name": acct_name,
                         "telemetry": telemetry,
                         "order_id": telemetry.get("order_id"),
-                        "quantity": acct_quantity,
+                        "quantity": actual_filled_qty,
                         "fill_price": fill_price,
+                        "profile": profile,
+                        "exchange_sl_id": exchange_sl_id,
                         "order_data": order_data
                     }
                 else:
@@ -4618,25 +5017,11 @@ async def execute_autopilot(
                 telemetry = res["telemetry"]
                 fill_price = res["fill_price"]
                 acct_quantity = res["quantity"]
+                profile = res["profile"]
+                exchange_sl_id = res.get("exchange_sl_id")
 
                 if risk_engine:
-                    if not hasattr(risk_engine, "trades_today_by_account"):
-                        risk_engine.trades_today_by_account = {}
-                    risk_engine.trades_today_by_account[acct_id] = int(risk_engine.trades_today_by_account.get(acct_id, 0)) + 1
-                    risk_engine.trades_today_count = max(risk_engine.trades_today_by_account.values())
-
-                detected_regime = analysis.get("regime") or autonomous_state.get("last_regime") or "NOMINAL"
-                sent_score = float((analysis.get("model_scores") or {}).get("sentiment") or 0.0)
-                tech_score = float((analysis.get("model_scores") or {}).get("technical") or 0.0)
-                conf_val = float(analysis.get("confidence") or 0.0)
-                profile = get_hybrid_trailing_profile(
-                    detected_regime,
-                    sentiment_score=sent_score,
-                    confidence=conf_val,
-                    technical_score=tech_score,
-                    spot_atr=float(analysis.get("spot_atr") or 0.0),
-                    entry_price=fill_price
-                )
+                    risk_engine.record_trade_entry(acct_id)
 
                 acct_pos_key = f"{acct_id}:{resolved_symbol}"
                 active_live_positions[acct_pos_key] = {
@@ -4644,12 +5029,16 @@ async def execute_autopilot(
                     "account_name": acct_name,
                     "tradingsymbol": resolved_symbol,
                     "exchange": target_exchange,
+                    "product": "INTRADAY",
                     "quantity": acct_quantity,
                     "entry_price": fill_price,
-                    "entry_time": datetime.now(),
+                    "entry_time": get_ist_now(),
                     "peak_price": fill_price,
                     "regime_profile": profile["regime_profile"],
                     "stop_loss_pct": profile["stop_loss_pct"],
+                    "target_1_pct": profile.get("target_1_pct", 24.0),
+                    "target_1_ratio": profile.get("target_1_ratio", 0.5),
+                    "target_1_scaled": False,
                     "target_pct": profile["target_pct"],
                     "breakeven_trigger_pct": profile["breakeven_trigger_pct"],
                     "breakeven_lock_pct": profile["breakeven_lock_pct"],
@@ -4660,13 +5049,18 @@ async def execute_autopilot(
                     "stage3_trigger_pct": profile.get("stage3_trigger_pct", 75.0),
                     "stage3_trail_gap": profile.get("stage3_trail_gap", 18.0),
                     "max_hold_minutes": profile["max_hold_minutes"],
+                    "exchange_sl_id": exchange_sl_id,
                     "analysis": analysis,
                 }
-                logger.info(f"🎯 [Autopilot Copy-Trade] Registered position for [{acct_name}] {resolved_symbol}: Qty {acct_quantity} @ ₹{fill_price:.2f}")
+                logger.info(
+                    f"🎯 [Autopilot Copy-Trade] Registered position for [{acct_name}] {resolved_symbol}: "
+                    f"Qty {acct_quantity} @ ₹{fill_price:.2f} | ExchangeSL={exchange_sl_id}"
+                )
                 executed_accounts.append({
                     "account_id": acct_id,
                     "account_name": acct_name,
                     "order_id": telemetry.get("order_id"),
+                    "exchange_sl_id": exchange_sl_id,
                     "quantity": acct_quantity,
                     "fill_price": fill_price,
                 })
