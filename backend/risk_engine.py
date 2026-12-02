@@ -157,8 +157,8 @@ class RiskEngine:
         sizing_pct = 0.98 if is_high_conviction else 0.50
         max_trade_budget = available_cash * sizing_pct
 
-        # For smaller accounts (<= ₹10,000, like Doss), ensure 1 lot is funded even at 50% cap
-        if available_cash <= 10000.0 and cost_per_lot <= (available_cash * 0.98):
+        # For smaller accounts (<= ₹15,000, like Doss), ensure 1 lot is funded even at 50% cap
+        if available_cash <= 15000.0 and cost_per_lot <= (available_cash * 0.98):
             max_trade_budget = max(max_trade_budget, cost_per_lot)
 
         # Drawdown defense: If nursing any daily loss today, strictly 1 lot
@@ -229,14 +229,20 @@ class RiskEngine:
                     "reason": f"COOL-OFF ACTIVE: Revenge trade protection in effect. Re-locks in {mins}m."
                 }
 
-        # Check Daily Loss Limit (per-account + global)
+        # Check Daily Loss Limit (per-account isolated when account_id provided; global otherwise)
         if acct_id:
             acct_loss = float(self.daily_loss_by_account.get(acct_id, 0.0))
             acct_limit = float(self.daily_loss_limit_by_account.get(acct_id) or self.daily_loss_limit)
             if acct_loss >= acct_limit:
                 return {"allowed": False, "reason": f"Daily loss limit reached for account {acct_id} (₹{acct_loss:.2f} >= ₹{acct_limit:.2f})."}
-        if self.current_daily_loss >= self.daily_loss_limit:
-            return {"allowed": False, "reason": "Daily loss limit reached."}
+            # Only enforce global daily loss limit against combined multi-account ceiling so one account's
+            # loss never falsely blocks a green sibling account.
+            combined_limit = max(self.daily_loss_limit, sum(self.daily_loss_limit_by_account.values()))
+            if self.current_daily_loss >= combined_limit:
+                return {"allowed": False, "reason": f"Combined portfolio daily loss limit reached (₹{self.current_daily_loss:.2f} >= ₹{combined_limit:.2f})."}
+        else:
+            if self.current_daily_loss >= self.daily_loss_limit:
+                return {"allowed": False, "reason": "Daily loss limit reached."}
 
         # --- Prime Intraday Entry Window & EOD Theta-Crush Block ---
         if not order_details.get("is_exit"):
@@ -255,15 +261,14 @@ class RiskEngine:
             if (now.hour == 14 and now.minute >= 35) or now.hour >= 15:
                 return {"allowed": False, "reason": "LATE-SESSION THETA GUARD: New option-buying entries blocked after 14:35 IST to avoid 3 PM institutional whipsaw & theta crush."}
             # MIDDAY LUNCH-LULL LOCKOUT (11:30 - 13:15 IST):
-            # Preserves cash during the 65% volume drop window before European open.
+            # Strictly requires confidence >= 82% (never bypassed by the 75% ORB is_high_conviction flag).
             is_lunch_lull = (now.hour == 11 and now.minute >= 30) or (now.hour == 12) or (now.hour == 13 and now.minute < 15)
             if is_lunch_lull:
                 conf = float(order_details.get("confidence") or 0.0)
-                is_high_conv = bool(order_details.get("is_high_conviction", False)) or (conf >= 82.0)
-                if not is_high_conv:
+                if conf < 82.0:
                     return {
-                        "allowed": False, 
-                        "reason": "MIDDAY LUNCH-LULL LOCKOUT (11:30 - 13:15 IST): Institutional volume dry-up window. Preserving buying power for 13:15 European Open & Power-Hour gamma expansion."
+                        "allowed": False,
+                        "reason": f"MIDDAY LUNCH-LULL LOCKOUT (11:30 - 13:15 IST): Confidence {conf:.1f}% < 82.0% required during institutional volume dry-up."
                     }
             if acct_id:
                 acct_trades = int(getattr(self, "trades_today_by_account", {}).get(acct_id, 0))
@@ -324,9 +329,10 @@ class RiskEngine:
                 self.circuit_breaker_by_account[account_id] = True
                 notifier.notify_sync(f"🚫 *RISK BREACH ({account_id})*: Account Daily Loss Limit Reached (₹{acct_loss:.2f} / ₹{acct_limit:.2f}). Account Halted.")
 
-        if self.current_daily_loss >= self.daily_loss_limit:
+        combined_limit = max(self.daily_loss_limit, sum(self.daily_loss_limit_by_account.values()))
+        if self.current_daily_loss >= combined_limit:
             self.circuit_breaker_active = True
-            notifier.notify_sync(f"🚫 *RISK BREACH*: Daily Loss Limit Reached (₹{self.current_daily_loss:.2f}). Trading Halted.")
+            notifier.notify_sync(f"🚫 *RISK BREACH*: Combined Portfolio Daily Loss Limit Reached (₹{self.current_daily_loss:.2f} / ₹{combined_limit:.2f}). Trading Halted.")
 
         self._save_state()
 

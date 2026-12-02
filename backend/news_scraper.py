@@ -1,10 +1,25 @@
 import logging
 import urllib.parse
 import xml.etree.ElementTree as ET
-from typing import List, Dict
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from typing import List, Dict, Optional
 import requests
 
 logger = logging.getLogger("NewsScraper")
+
+def _is_recent_pubdate(pub_text: Optional[str], max_age_hours: int = 48) -> bool:
+    """Rejects stale RSS headlines older than max_age_hours (e.g. 2022-2025 archive hits)."""
+    if not pub_text or not str(pub_text).strip():
+        return True
+    try:
+        dt = parsedate_to_datetime(str(pub_text).strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - dt.astimezone(timezone.utc)
+        return age <= timedelta(hours=max_age_hours)
+    except Exception:
+        return True
 
 class NewsScraper:
     """
@@ -68,88 +83,111 @@ class NewsScraper:
         return self.fetch_latest_news(query)
 
     def _fetch_google_news_rss(self, query: str) -> List[Dict]:
-        """Fetches curated news from Google News RSS."""
+        """Fetches curated recent (<=48h) news from Google News RSS."""
         items = []
         try:
-            encoded_q = urllib.parse.quote_plus(f"{query} NSE Nifty BankNifty market")
+            encoded_q = urllib.parse.quote_plus(f"{query} NSE Nifty BankNifty market when:2d")
             url = f"https://news.google.com/rss/search?q={encoded_q}&hl=en-IN&gl=IN&ceid=IN:en"
             res = requests.get(url, headers=self.headers, timeout=5)
             if res.ok:
                 root = ET.fromstring(res.content)
-                for item in root.findall(".//item")[:6]:
+                for item in root.findall(".//item")[:10]:
                     title_elem = item.find("title")
                     source_elem = item.find("source")
                     pub_elem = item.find("pubDate")
+                    pub_txt = pub_elem.text.strip() if pub_elem is not None and pub_elem.text else ""
+                    if not _is_recent_pubdate(pub_txt, max_age_hours=48):
+                        continue
                     if title_elem is not None and title_elem.text:
                         items.append({
                             "title": title_elem.text.strip(),
-                            "snippet": pub_elem.text.strip() if pub_elem is not None and pub_elem.text else "",
+                            "snippet": pub_txt,
                             "source": source_elem.text.strip() if source_elem is not None and source_elem.text else "Google News"
                         })
+                        if len(items) >= 6:
+                            break
         except Exception as e:
             logger.debug(f"Google News RSS fetch error: {e}")
         return items
 
     def _fetch_et_rss(self) -> List[Dict]:
-        """Fetches live institutional market headlines from Economic Times."""
+        """Fetches live institutional market headlines (<=48h) from Economic Times."""
         items = []
         try:
             url = "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"
             res = requests.get(url, headers=self.headers, timeout=5)
             if res.ok:
                 root = ET.fromstring(res.content)
-                for item in root.findall(".//item")[:8]:
+                for item in root.findall(".//item")[:12]:
                     title_elem = item.find("title")
                     desc_elem = item.find("description")
+                    pub_elem = item.find("pubDate")
+                    pub_txt = pub_elem.text.strip() if pub_elem is not None and pub_elem.text else ""
+                    if not _is_recent_pubdate(pub_txt, max_age_hours=48):
+                        continue
                     if title_elem is not None and title_elem.text:
                         items.append({
                             "title": title_elem.text.strip(),
                             "snippet": (desc_elem.text.strip()[:100] if desc_elem is not None and desc_elem.text else ""),
                             "source": "Economic Times"
                         })
+                        if len(items) >= 8:
+                            break
         except Exception as e:
             logger.debug(f"Economic Times RSS fetch error: {e}")
         return items
 
     def _fetch_livemint_rss(self) -> List[Dict]:
-        """Fetches live market and earnings news from Livemint."""
+        """Fetches live market and earnings news (<=48h) from Livemint."""
         items = []
         try:
             url = "https://www.livemint.com/rss/markets"
             res = requests.get(url, headers=self.headers, timeout=5)
             if res.ok:
                 root = ET.fromstring(res.content)
-                for item in root.findall(".//item")[:8]:
+                for item in root.findall(".//item")[:12]:
                     title_elem = item.find("title")
                     desc_elem = item.find("description")
+                    pub_elem = item.find("pubDate")
+                    pub_txt = pub_elem.text.strip() if pub_elem is not None and pub_elem.text else ""
+                    if not _is_recent_pubdate(pub_txt, max_age_hours=48):
+                        continue
                     if title_elem is not None and title_elem.text:
                         items.append({
                             "title": title_elem.text.strip(),
                             "snippet": (desc_elem.text.strip()[:100] if desc_elem is not None and desc_elem.text else ""),
                             "source": "Livemint"
                         })
+                        if len(items) >= 8:
+                            break
         except Exception as e:
             logger.debug(f"Livemint RSS fetch error: {e}")
         return items
 
     def _fetch_social_sentiment_rss(self, query: str) -> List[Dict]:
-        """Fetches retail trader sentiment, option flow buzz, and retail discussion headlines."""
+        """Fetches recent (<=48h) retail trader sentiment and option flow headlines."""
         items = []
         try:
-            social_query = f"{query} retail traders sentiment FII DII option buyers bulls bears"
+            social_query = f"{query} retail traders sentiment FII DII option buyers bulls bears when:2d"
             encoded_q = urllib.parse.quote_plus(social_query)
             url = f"https://news.google.com/rss/search?q={encoded_q}&hl=en-IN&gl=IN&ceid=IN:en"
             res = requests.get(url, headers=self.headers, timeout=5)
             if res.ok:
                 root = ET.fromstring(res.content)
-                for item in root.findall(".//item")[:5]:
+                for item in root.findall(".//item")[:8]:
                     title_elem = item.find("title")
+                    pub_elem = item.find("pubDate")
+                    pub_txt = pub_elem.text.strip() if pub_elem is not None and pub_elem.text else ""
+                    if not _is_recent_pubdate(pub_txt, max_age_hours=48):
+                        continue
                     if title_elem is not None and title_elem.text:
                         items.append({
                             "title": title_elem.text.strip(),
                             "snippet": "Retail & Social Mood Discussion",
                             "source": "Retail Trader Pulse"
                         })
+                        if len(items) >= 5:
+                            break
         except Exception as e:
             logger.debug(f"Social sentiment RSS fetch error: {e}")
         return items

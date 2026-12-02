@@ -178,6 +178,83 @@ class TestFITTStrategyEngine(unittest.TestCase):
         self.assertIn("DOSS_SHADOW", lb["accounts"])
         self.assertIn("DAYA_SHADOW", lb["accounts"])
 
+    def test_shadow_head_to_head_revenue_comparison(self):
+        start = datetime(2026, 12, 2, 9, 20, tzinfo=IST)
+        bars = []
+        price = 25650.0
+        for i in range(73):
+            dt = start + timedelta(minutes=5 * i)
+            delta = 12.0 if i < 22 else (-3.0 if i < 46 else 14.0)
+            o = price
+            c = round(price + delta, 2)
+            bars.append({"timestamp": dt.isoformat(), "open": o, "high": max(o, c) + 10.0, "low": min(o, c) - 8.0, "close": c, "volume": 5000})
+            price = c
+        cmp = self.engine.compare_systems_for_max_revenue("NIFTY", bars, vix=15.5, dte_days=2.0)
+        self.assertEqual(cmp["execution_mode"], "SHADOW_OBSERVATORY")
+        self.assertEqual(len(cmp["systems_comparison"]), 3)
+        self.assertIn(cmp["revenue_winner"], {"UPGRADED_CORE_ENGINE", "FITT_LEAN_HYBRID_4", "FITT_FULL_DYNAMIC_10"})
+
+    def test_tier1_lunch_lull_strict_82_and_per_account_isolation(self):
+        from unittest.mock import patch
+        from risk_engine import RiskEngine
+
+        re = RiskEngine(daily_loss_limit=6062.9, max_position_size=60629.0, max_open_positions=1, persist=False)
+        re.sync_account_capital("AACB779182", 10629.0)  # Doss limit ₹1,062.90
+        re.sync_account_capital("AACN642714", 50000.0)  # Daya limit ₹5,000.00
+
+        # 1. Strict 82% lunch-lull gate: 78% with is_high_conviction=True MUST be rejected at 12:02 IST
+        lunch_dt = datetime(2026, 12, 2, 12, 2, tzinfo=IST)
+        with patch("risk_engine.get_ist_now", return_value=lunch_dt):
+            res_78 = re.validate_order({
+                "account_id": "AACN642714",
+                "quantity": 65,
+                "price": 115.0,
+                "confidence": 78.0,
+                "is_high_conviction": True,
+                "open_positions_count": 0,
+                "account_max_position_size": 25000.0,
+            })
+            self.assertFalse(res_78["allowed"])
+            self.assertIn("82.0%", res_78["reason"])
+
+            res_84 = re.validate_order({
+                "account_id": "AACN642714",
+                "quantity": 65,
+                "price": 115.0,
+                "confidence": 84.0,
+                "is_high_conviction": True,
+                "open_positions_count": 0,
+                "account_max_position_size": 25000.0,
+            })
+            self.assertTrue(res_84["allowed"])
+
+        # 2. Daya loses ₹2,739 (< ₹5,000 limit); Doss (green) MUST NOT be blocked even if global limit was smaller
+        re.daily_loss_limit = 1062.90  # Simulate stale single-account sync
+        re.update_pnl(-2739.75, trade_id="DAYA_LOSS_1", account_id="AACN642714")
+        self.assertFalse(re.circuit_breaker_active)
+        morning_dt = datetime(2026, 12, 2, 10, 30, tzinfo=IST)
+        with patch("risk_engine.get_ist_now", return_value=morning_dt):
+            doss_check = re.validate_order({
+                "account_id": "AACB779182",
+                "quantity": 65,
+                "price": 120.0,
+                "confidence": 78.0,
+                "open_positions_count": 0,
+                "account_max_position_size": 10416.0,
+            })
+            self.assertTrue(doss_check["allowed"], f"Doss should remain allowed: {doss_check}")
+
+        # 3. Doss ₹15k 1-lot floor allows 1 lot @ ₹7,485 even on 78% confidence
+        sizing = re.calculate_compounded_position_size(available_cash=10629.0, lot_size=65, option_ltp=115.15, confidence=78.0)
+        self.assertEqual(sizing["lots"], 1)
+        self.assertGreaterEqual(sizing["max_budget"], 7484.75)
+
+    def test_tier2_news_48h_recency_filter(self):
+        from news_scraper import _is_recent_pubdate
+        self.assertFalse(_is_recent_pubdate("Mon, 10 Jan 2022 12:34:56 GMT", max_age_hours=48))
+        self.assertFalse(_is_recent_pubdate("Fri, 19 Dec 2025 08:00:00 GMT", max_age_hours=48))
+        self.assertTrue(_is_recent_pubdate("", max_age_hours=48))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

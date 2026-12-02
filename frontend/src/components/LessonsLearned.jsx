@@ -369,7 +369,19 @@ const LessonsLearned = () => {
             items: [
                 { title: "1,500-Cell FITT Matrix (5 Frequency × 5 Intensity × 6 Time × 10 Strategy Types)", detail: "Engineered backend/fitt_engine.py to dynamically adapt Frequency (0–10 trades/day + house-money bonus + 4x NSE fee gate), Intensity (Fractional Kelly + Winner Pyramiding + loss-streak deload), Time (6 intraday/DTE windows + stall exits), and 10 single-leg & multi-leg option structures across NIFTY, BANKNIFTY, FINNIFTY, and MIDCPNIFTY." },
                 { title: "Dynamic SL, Multi-Stage TSL & Bayesian Win-Rate vs. R:R Optimizer", detail: "Computes ATR/VIX/DTE-calibrated Stop-Loss, Breakeven + Stage 1/2/3 Trailing Stop-Loss ladders, dynamic Target-1/Target-2 R:R ratios, and empirical Bayesian Win-Rate vs. R:R Expectancy (R) & Kelly fraction per (strategy, regime) cell." },
-                { title: "Shadow-Only Multi-Account Leaderboard (Zero Live Impact)", detail: "Runs strictly inside Observatory shadow mode for virtual Doss (₹10.6k: single-leg + debit spreads) and Daya (₹50k: full 10-strategy library including Credit Spreads, Iron Condor, Iron Fly, and 1x2 Ratio Backspread) with full NSE F&O brokerage/STT deduction." }
+                { title: "Head-to-Head Shadow Revenue Comparator (/api/observatory/fitt/compare)", detail: "Benchmarks Upgraded Core Engine vs. FITT Lean Hybrid (4 strategies) vs. FITT Full Dynamic (10 strategies) on identical 5m bars net of NSE brokerage/STT to prove which system produces maximum revenue before live promotion." }
+            ]
+        },
+        {
+            category: "25. INTRADAY POST-MORTEM TIER 1 & TIER 2 OPTIMIZATION (02-DEC-2026)",
+            icon: Target,
+            color: "text-emerald-400",
+            borderColor: "border-emerald-500/20",
+            bgColor: "bg-emerald-500/5",
+            items: [
+                { title: "Strict 82% Lunch-Lull Lockout & Isolated Multi-Account Breakers", detail: "Closed the 75% ORB flag bypass that allowed a 12:02 IST 78% midday trade (-₹2,739), synced global daily_loss_limit strictly to combined Doss + Daya capital so one account's loss never halts a green sibling account, and raised Doss's 1-lot floor to ₹15,000." },
+                { title: "+12% / +18% (+10% Lock) / +20% T1 Ladder & Pre-Exit SL Reduction", detail: "Eliminated the +18% to +28% TSL dead zone that turned a +20.6% winner (+₹11,856 unrealized) into +2% (+₹1,150), added 30m time-decay trail tightening, and pre-reduced Exchange SL-L quantity BEFORE Target-1 partial scale-outs to prevent Angel One margin/double-sell races." },
+                { title: "OCI 10.0.0.107 Persistence, 48h News Filter & Cloud Latency Cleanup", detail: "Persisted Daya's secondary static IP (10.0.0.107 -> 129.225.113.39) via systemd ExecStartPre drop-in, enforced a 48-hour RSS recency filter in news_scraper.py, cached missing optional ML imports (torch/gymnasium/pykalman), and staggered fresh SmartAPI logins by 1.2s." }
             ]
         }
     ];

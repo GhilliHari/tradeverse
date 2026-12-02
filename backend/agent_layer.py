@@ -146,6 +146,8 @@ class IntelligenceLayer:
 
     @property
     def tft_engine(self):
+        if getattr(self, "_tft_unavailable", False):
+            return None
         if self._tft_engine is None and self.features:
             try:
                 from tft_engine import TFTEngine
@@ -155,12 +157,17 @@ class IntelligenceLayer:
                     logger.info("✅ TFT Engine Loaded")
                 else:
                     logger.warning("⚠️ TFT Engine available but model file missing or mismatched. Will train on next cycle.")
+            except (ImportError, ModuleNotFoundError) as e:
+                self._tft_unavailable = True
+                logger.info(f"ℹ️ TFT Engine disabled on this host (optional dependency missing: {e}).")
             except Exception as e:
                 logger.error(f"Lazy Load TFTEngine Failed: {e}")
         return self._tft_engine
 
     @property
     def rl_agent(self):
+        if getattr(self, "_rl_unavailable", False):
+            return None
         if self._rl_agent is None and self.features:
             try:
                 from rl_trading_agent import RLTradingAgent
@@ -170,6 +177,9 @@ class IntelligenceLayer:
                     logger.info("✅ RL agent Loaded")
                 else:
                     logger.warning("⚠️ RL Agent available but model file missing or mismatched. Will train on next cycle.")
+            except (ImportError, ModuleNotFoundError) as e:
+                self._rl_unavailable = True
+                logger.info(f"ℹ️ RL Agent disabled on this host (optional dependency missing: {e}).")
             except Exception as e:
                 logger.error(f"Lazy Load RL agent Failed: {e}")
         return self._rl_agent
@@ -392,13 +402,23 @@ class IntelligenceLayer:
                 # --- NEW COR UPGRADE PIPELINE ---
                 
                 # 1. Apply Stability Filtering (Kalman) to close prices
-                if self.stability_filters and not pipeline.cleaned_data.empty:
+                if self.stability_filters and not pipeline.cleaned_data.empty and not getattr(self, "_kalman_unavailable", False):
                     # Smoothing price action for better signal detection
                     try:
                         pipeline.cleaned_data['Close_Smoothed'] = self.stability_filters.apply_kalman_filter(pipeline.cleaned_data['Close'])
-                    except Exception as k_err:
-                        logger.warning(f"Kalman Filter failed: {k_err}. Skipping smoothing.")
+                    except (ImportError, ModuleNotFoundError) as k_err:
+                        self._kalman_unavailable = True
+                        logger.info(f"ℹ️ Kalman Filter disabled on this host (optional dependency missing: {k_err}).")
                         pipeline.cleaned_data['Close_Smoothed'] = pipeline.cleaned_data['Close']
+                    except Exception as k_err:
+                        if "No module named" in str(k_err):
+                            self._kalman_unavailable = True
+                            logger.info(f"ℹ️ Kalman Filter disabled on this host ({k_err}).")
+                        else:
+                            logger.warning(f"Kalman Filter failed: {k_err}. Skipping smoothing.")
+                        pipeline.cleaned_data['Close_Smoothed'] = pipeline.cleaned_data['Close']
+                elif not pipeline.cleaned_data.empty and 'Close_Smoothed' not in pipeline.cleaned_data.columns:
+                    pipeline.cleaned_data['Close_Smoothed'] = pipeline.cleaned_data['Close']
                 
                 # 2. Detect Current Regime
                 current_regime = "NOMINAL"

@@ -1373,6 +1373,348 @@ class FITTStrategyEngine:
 
             return sim.get_leaderboard()
 
+    def compare_systems_for_max_revenue(
+        self,
+        symbol: str,
+        bars: List[Dict[str, Any]],
+        vix: float = 15.5,
+        dte_days: float = 2.0,
+    ) -> Dict[str, Any]:
+        """
+        Head-to-head shadow comparison on identical 5-minute intraday bars to determine
+        which trading architecture produces the highest net revenue (after NSE F&O fees):
+        1. UPGRADED_CORE_ENGINE: Tier 1 + Tier 2 live rules (ITM/ATM directional buy only,
+           strict >=82% lunch-lull lockout, 2 trades/day cap, +12% BE / +18% (+10% lock) / +20% T1)
+        2. FITT_LEAN_HYBRID: FITT dynamic SL/TSL/Frequency/Intensity selecting best among
+           top 4 practical structures (ITM_MOMENTUM, ATM_BREAKOUT, GEX_VWAP_MEAN_REVERT,
+           DIRECTIONAL_DEBIT_SPREAD)
+        3. FITT_FULL_DYNAMIC_10: FITT dynamic router selecting best across ALL 10 structures
+           (including Credit Spread, Iron Condor, Iron Fly, Ratio Backspread, Long Strangle)
+        """
+        import tempfile
+
+        profiles = {
+            "UPGRADED_CORE_ENGINE": {
+                "allowed_types": {"ITM_MOMENTUM_BUY", "ATM_BREAKOUT_BUY"},
+                "max_trades_override": 2,
+                "enforce_lunch_82": True,
+                "single_best_only": True,
+            },
+            "FITT_LEAN_HYBRID_4": {
+                "allowed_types": {
+                    "ITM_MOMENTUM_BUY",
+                    "ATM_BREAKOUT_BUY",
+                    "GEX_VWAP_MEAN_REVERT",
+                    "DIRECTIONAL_DEBIT_SPREAD",
+                },
+                "max_trades_override": None,
+                "enforce_lunch_82": False,
+                "single_best_only": True,
+            },
+            "FITT_FULL_DYNAMIC_10": {
+                "allowed_types": set(STRATEGY_LIBRARY.keys()),
+                "max_trades_override": None,
+                "enforce_lunch_82": False,
+                "single_best_only": True,
+            },
+        }
+
+        comparison_rows: List[Dict[str, Any]] = []
+        for prof_name, pcfg in profiles.items():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                sim = FITTStrategyEngine(data_dir=tmpdir)
+                closes: List[float] = []
+                vwap_num = 0.0
+                vwap_den = 0.0
+                vwap_crosses = 0
+                prev_above: Optional[bool] = None
+                orb_high = -1e18
+                orb_low = 1e18
+
+                for idx, b in enumerate(bars):
+                    ts = b.get("timestamp")
+                    dt = datetime.fromisoformat(ts) if isinstance(ts, str) else ts
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=IST)
+                    h = float(b["high"])
+                    l = float(b["low"])
+                    c = float(b["close"])
+                    v = max(1.0, float(b.get("volume", 1000.0)))
+                    closes.append(c)
+
+                    typical = (h + l + c) / 3.0
+                    vwap_num += typical * v
+                    vwap_den += v
+                    vwap = vwap_num / max(1.0, vwap_den)
+                    above = c >= vwap
+                    if prev_above is not None and above != prev_above:
+                        vwap_crosses += 1
+                    prev_above = above
+
+                    if idx < 3:
+                        orb_high = max(orb_high, h)
+                        orb_low = min(orb_low, l)
+
+                    ema9 = sum(closes[-9:]) / min(len(closes), 9)
+                    ema21 = sum(closes[-21:]) / min(len(closes), 21)
+                    ema_slope_pct = ((ema9 - ema21) / max(1.0, c)) * 100.0
+                    vwap_dist_pct = ((c - vwap) / max(1.0, vwap)) * 100.0
+                    tr_pct = ((h - l) / max(1.0, c)) * 100.0
+                    diffs = [closes[i] - closes[i - 1] for i in range(max(1, len(closes) - 14), len(closes))]
+                    gains = sum(x for x in diffs if x > 0)
+                    losses = abs(sum(x for x in diffs if x < 0))
+                    rsi = 100.0 - (100.0 / (1.0 + (gains / max(1e-6, losses)))) if diffs else 50.0
+                    adx_proxy = min(55.0, max(10.0, abs(ema_slope_pct) * 180.0 + (12.0 if vwap_crosses <= 2 else 0.0)))
+                    recent = closes[-15:]
+                    mean_r = sum(recent) / len(recent)
+                    std_r = math.sqrt(sum((x - mean_r) ** 2 for x in recent) / max(1, len(recent)))
+                    bb_squeeze = min(1.5, (std_r / max(1e-6, mean_r)) / 0.0025)
+
+                    bias = "BULLISH" if ema_slope_pct > 0.03 and c >= vwap else ("BEARISH" if ema_slope_pct < -0.03 and c <= vwap else "NEUTRAL")
+                    conf = min(0.92, max(0.50, 0.55 + abs(ema_slope_pct) * 1.8 + (0.08 if abs(vwap_dist_pct) > 0.15 else 0.0)))
+
+                    tel = MarketTelemetry(
+                        symbol=symbol.upper(),
+                        timestamp=dt.isoformat(),
+                        spot_price=c,
+                        vix=float(b.get("vix", vix)),
+                        iv_percentile=float(b.get("iv_percentile", 45.0)),
+                        atr_pct=max(0.10, tr_pct),
+                        adx=adx_proxy,
+                        ema_slope_pct=ema_slope_pct,
+                        vwap_distance_pct=vwap_dist_pct,
+                        vwap_crosses_today=vwap_crosses,
+                        rsi=rsi,
+                        bb_squeeze_ratio=bb_squeeze,
+                        orb_width_vs_atr=max(0.5, ((orb_high - orb_low) / max(1.0, c) * 100.0) / max(0.10, tr_pct)),
+                        bias=bias,
+                        signal_confidence=conf,
+                        dte_days=dte_days,
+                        constituent_alignment=0.65 if bias == "BULLISH" else (-0.65 if bias == "BEARISH" else 0.0),
+                    )
+
+                    # Step exits first on open positions, then filtered single-best entry
+                    sim._step_filtered_profile(
+                        tel=tel,
+                        now_ist=dt,
+                        allowed_types=pcfg["allowed_types"],
+                        max_trades_override=pcfg["max_trades_override"],
+                        enforce_lunch_82=pcfg["enforce_lunch_82"],
+                    )
+
+                lb = sim.get_leaderboard()
+                completed = sim.completed_shadow_trades
+                wins = [t for t in completed if t.net_pnl_inr > 0]
+                losses_l = [t for t in completed if t.net_pnl_inr <= 0]
+                gp = sum(t.net_pnl_inr for t in wins)
+                gl = abs(sum(t.net_pnl_inr for t in losses_l))
+                pf = round(gp / gl, 2) if gl > 0 else (99.0 if gp > 0 else 0.0)
+                wr = round((len(wins) / len(completed)) * 100.0, 2) if completed else 0.0
+                avg_r = round(sum(t.realized_r for t in completed) / len(completed), 3) if completed else 0.0
+                fees = round(sum(t.estimated_fees_inr for t in completed), 2)
+                net_rev = round(sum(t.net_pnl_inr for t in completed), 2)
+                doss_pnl = round(sum(t.net_pnl_inr for t in completed if t.account_key == "DOSS_SHADOW"), 2)
+                daya_pnl = round(sum(t.net_pnl_inr for t in completed if t.account_key == "DAYA_SHADOW"), 2)
+
+                comparison_rows.append({
+                    "system_profile": prof_name,
+                    "completed_trades": len(completed),
+                    "win_rate_pct": wr,
+                    "profit_factor": pf,
+                    "expectancy_r": avg_r,
+                    "total_fees_inr": fees,
+                    "doss_net_pnl_inr": doss_pnl,
+                    "daya_net_pnl_inr": daya_pnl,
+                    "combined_net_revenue_inr": net_rev,
+                    "roi_pct": round((net_rev / 60629.0) * 100.0, 2),
+                    "top_strategies_used": [
+                        {"strategy_type": r["strategy_type"], "trades": r["completed_trades"], "net_pnl_inr": r["net_pnl_inr"]}
+                        for r in lb["leaderboard"] if r["completed_trades"] > 0
+                    ],
+                })
+
+        comparison_rows.sort(key=lambda r: (r["combined_net_revenue_inr"], r["profit_factor"]), reverse=True)
+        winner = comparison_rows[0]["system_profile"] if comparison_rows else "NONE"
+        return {
+            "execution_mode": self.execution_mode,
+            "symbol": symbol.upper(),
+            "bars_replayed": len(bars),
+            "revenue_winner": winner,
+            "systems_comparison": comparison_rows,
+        }
+
+    def _step_filtered_profile(
+        self,
+        tel: MarketTelemetry,
+        now_ist: datetime,
+        allowed_types: set,
+        max_trades_override: Optional[int] = None,
+        enforce_lunch_82: bool = False,
+    ):
+        """Helper used by compare_systems_for_max_revenue() to run a clean single-position profile."""
+        prescription = self.generate_fitt_prescription(tel, DEFAULT_SHADOW_ACCOUNTS, now_ist=now_ist)
+        regime = prescription["regime_info"]["regime"]
+        tw = prescription["regime_info"]["time_window"]
+        is_eod = now_ist.time() >= time(15, 20)
+
+        # 1. Manage exits (reuses full dynamic TSL / T1 / EOD exit logic)
+        for tid in list(self.open_shadow_trades.keys()):
+            tr = self.open_shadow_trades[tid]
+            if tr.symbol != tel.symbol:
+                continue
+            entry_dt = datetime.fromisoformat(tr.entry_timestamp)
+            if entry_dt.tzinfo is None:
+                entry_dt = entry_dt.replace(tzinfo=IST)
+            elapsed_mins = max(0.0, (now_ist - entry_dt).total_seconds() / 60.0)
+            gross_pnl, pnl_pct = self._mark_strategy_to_market(tr, tel.spot_price, tel.vix, elapsed_mins)
+            tr.peak_pnl_pct = max(tr.peak_pnl_pct, pnl_pct)
+            rr = tr.rr_spec
+
+            if tr.peak_pnl_pct >= float(rr["tsl_breakeven_trigger_pct"]):
+                tr.active_sl_pct = max(tr.active_sl_pct, float(rr["tsl_breakeven_lock_pct"]))
+            if tr.peak_pnl_pct >= 18.0:
+                tr.active_sl_pct = max(tr.active_sl_pct, 10.0)
+            if elapsed_mins >= 30.0 and tr.peak_pnl_pct >= 12.0 and pnl_pct > 5.0:
+                tr.active_sl_pct = max(tr.active_sl_pct, round(tr.peak_pnl_pct - 6.0, 2))
+            if tr.peak_pnl_pct >= float(rr["tsl_stage2_trigger_pct"]):
+                tr.active_sl_pct = max(tr.active_sl_pct, round(tr.peak_pnl_pct - float(rr["tsl_stage2_gap_pct"]), 2))
+            elif tr.peak_pnl_pct >= float(rr["tsl_stage1_trigger_pct"]):
+                tr.active_sl_pct = max(tr.active_sl_pct, round(tr.peak_pnl_pct - float(rr["tsl_stage1_gap_pct"]), 2))
+
+            if not tr.target_1_scaled and pnl_pct >= min(20.0, float(rr["target_1_pct"])):
+                tr.target_1_scaled = True
+                if tr.lots >= 2:
+                    ratio = float(rr["scale_out_ratio"])
+                    tr.realized_partial_pnl_inr = round(tr.realized_partial_pnl_inr + gross_pnl * ratio, 2)
+                    tr.remaining_ratio = round(max(0.25, 1.0 - ratio), 2)
+                else:
+                    tr.active_sl_pct = max(tr.active_sl_pct, 15.0)
+
+            exit_reason = None
+            if is_eod:
+                exit_reason = "EOD_1520_SQUAREOFF"
+            elif pnl_pct >= float(rr["target_2_pct"]):
+                exit_reason = f"TARGET_2_RUNNER (+{pnl_pct:.1f}%)"
+            elif pnl_pct <= tr.active_sl_pct:
+                exit_reason = f"TSL_OR_SL_HIT ({tr.active_sl_pct:+.1f}%)"
+            elif elapsed_mins >= float(rr["max_hold_minutes"]):
+                exit_reason = f"TIME_STOP ({int(rr['max_hold_minutes'])}m)"
+            elif elapsed_mins >= float(rr["stall_exit_minutes"]) and tr.peak_pnl_pct < 4.0 and pnl_pct <= 1.0:
+                exit_reason = f"STALL_EXIT ({int(rr['stall_exit_minutes'])}m)"
+
+            if exit_reason:
+                tr.status = "CLOSED"
+                tr.exit_timestamp = now_ist.isoformat()
+                tr.exit_spot = tel.spot_price
+                tr.exit_reason = exit_reason
+                tr.holding_minutes = round(elapsed_mins, 1)
+                tr.gross_pnl_inr = gross_pnl
+                tr.net_pnl_inr = round(gross_pnl - tr.estimated_fees_inr, 2)
+                tr.net_pnl_pct = round((tr.net_pnl_inr / max(100.0, tr.capital_deployed_inr)) * 100.0, 2)
+                init_risk = max(50.0, (tr.entry_net_value * tr.lot_size * tr.lots) * (abs(float(rr["sl_pct"])) / 100.0))
+                tr.realized_r = round(tr.net_pnl_inr / init_risk, 2)
+                self.completed_shadow_trades.append(tr)
+                del self.open_shadow_trades[tid]
+                self._update_empirical_stats(tr)
+
+                acc_cfg = DEFAULT_SHADOW_ACCOUNTS[tr.account_key]
+                st = self._get_account_daily_state(tr.account_key, acc_cfg)
+                st["net_pnl_inr"] = round(st["net_pnl_inr"] + tr.net_pnl_inr, 2)
+                st["current_capital"] = round(st["starting_capital"] + st["net_pnl_inr"], 2)
+                if tr.net_pnl_inr > 0:
+                    st["wins_today"] += 1
+                    st["loss_streak"] = 0
+                else:
+                    st["losses_today"] += 1
+                    st["loss_streak"] += 1
+                if st["net_pnl_inr"] <= -st["daily_loss_limit_inr"]:
+                    st["circuit_breaker"] = True
+
+        # 2. Single-best entry per account within allowed_types
+        if is_eod or regime == "WHIPSAW_REST":
+            return
+        is_lunch = (now_ist.hour == 11 and now_ist.minute >= 30) or (now_ist.hour == 12) or (now_ist.hour == 13 and now_ist.minute < 15)
+        if enforce_lunch_82 and is_lunch and (tel.signal_confidence * 100.0) < 82.0:
+            return
+        if now_ist.hour == 14 and now_ist.minute >= 35:
+            return
+
+        for acc_key, acc_cfg in DEFAULT_SHADOW_ACCOUNTS.items():
+            st = self._get_account_daily_state(acc_key, acc_cfg)
+            if st["circuit_breaker"]:
+                continue
+            if any(t.account_key == acc_key for t in self.open_shadow_trades.values()):
+                continue
+            freq = prescription["account_prescriptions"][acc_key]["frequency"]
+            max_day = max_trades_override if max_trades_override is not None else freq["max_trades_day"]
+            if st["trades_today"] >= max_day:
+                continue
+
+            cands = [
+                c for c in prescription["strategy_matrix"]
+                if c["strategy_type"] in allowed_types
+                and acc_key in c["eligible_accounts"]
+                and c["net_ev_1lot_inr"] > 0
+                and c["fee_target_multiple"] >= freq["min_ev_fee_multiple"]
+            ]
+            if not cands:
+                continue
+            cand = cands[0]
+            s_type = cand["strategy_type"]
+            meta = STRATEGY_LIBRARY[s_type]
+            rr = cand["rr_spec"]
+            pnl_pct_acc = round((st["net_pnl_inr"] / max(1.0, st["starting_capital"])) * 100.0, 2)
+            intensity = self.resolve_intensity_mode(
+                confidence=tel.signal_confidence,
+                expectancy_r=float(rr["expectancy_r"]),
+                kelly_fraction=float(rr["kelly_fraction"]),
+                account_pnl_pct=pnl_pct_acc,
+                loss_streak=st["loss_streak"],
+                supports_pyramiding=meta["supports_pyramiding"],
+            )
+            budget = st["current_capital"] * intensity["initial_capital_pct"]
+            margin_1lot = float(cand["margin_per_lot_inr"])
+            if st["current_capital"] <= 15000.0 and margin_1lot <= st["current_capital"] * 0.98:
+                budget = max(budget, margin_1lot)
+            lots = max(1, min(int(budget // max(1.0, margin_1lot)), max(1, int((st["current_capital"] * 0.95) // max(1.0, margin_1lot)))))
+            if margin_1lot * lots > st["current_capital"] * 0.98:
+                continue
+
+            lot_size = INDEX_SPECS.get(tel.symbol.upper(), INDEX_SPECS["NIFTY"])["lot"]
+            est_turnover = sum(float(l["entry_price"]) * int(l["ratio"]) * lot_size * lots for l in cand["legs"]) * 2.0
+            est_fees = _estimate_nse_fno_roundtrip_fees(meta["legs_count"], est_turnover)
+            tid = f"CMP_{now_ist.strftime('%H%M')}_{acc_key[:4]}_{s_type}_{uuid.uuid4().hex[:4]}"
+            self.open_shadow_trades[tid] = FITTShadowTrade(
+                trade_id=tid,
+                account_key=acc_key,
+                account_name=acc_cfg["name"],
+                symbol=tel.symbol,
+                strategy_type=s_type,
+                strategy_name=meta["name"],
+                category=meta["category"],
+                direction=cand["direction"],
+                regime=regime,
+                time_window=tw,
+                frequency_mode=freq["frequency_mode"],
+                intensity_mode=intensity["intensity_mode"],
+                entry_timestamp=now_ist.isoformat(),
+                entry_spot=tel.spot_price,
+                entry_vix=tel.vix,
+                dte_days=tel.dte_days,
+                legs=cand["legs"],
+                lot_size=lot_size,
+                lots=lots,
+                capital_deployed_inr=round(margin_1lot * lots, 2),
+                margin_required_inr=round(margin_1lot * lots, 2),
+                entry_net_value=float(cand["entry_net_value"]),
+                is_credit_strategy=bool(cand["is_credit"]),
+                estimated_fees_inr=est_fees,
+                rr_spec=rr,
+                pyramid_allowed=bool(intensity["pyramid_allowed"]),
+                active_sl_pct=float(rr["sl_pct"]),
+            )
+            st["trades_today"] += 1
+
     # ------------------------------------------------------------------
     # 9. Persistence Helpers (Shadow Observatory Files Only)
     # ------------------------------------------------------------------

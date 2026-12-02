@@ -307,21 +307,23 @@ def get_hybrid_trailing_profile(
     # 1. Trending Expansion Days (High Momentum / High Conviction Breakout)
     if any(k in reg_upper for k in ("TREND", "EXPANSION", "POWER_HOUR")) or is_high_conviction:
         target_pct = 100.0 if vix >= 13.0 else 60.0
-        trail_gap = 18.0 if vix >= 18.0 else 15.0
+        trail_gap = 16.0 if vix >= 18.0 else 13.0
         max_hold = 30 if is_afternoon_theta_zone else 55
         return {
             "regime_profile": "TRENDING_EXPANSION",
-            "target_1_pct": 28.0,           # Staged Take-Profit 1: scale 50% or lock +15%
+            "target_1_pct": 20.0,           # Earlier Target 1: scale 50% or lock +15% (prevents +20.6% -> +2% giveback)
             "target_1_ratio": 0.5,          # 50% partial exit on multi-lot positions
             "target_pct": target_pct,       # Full runner target
             "stop_loss_pct": base_sl_pct,   # ATR-calibrated stop loss (-12% to -16%)
-            "breakeven_trigger_pct": 18.0,  # Noise-resistant breakeven trigger
+            "breakeven_trigger_pct": 12.0,  # Early breakeven lock (+12% -> +2% net profit)
             "breakeven_lock_pct": 2.0,      # Lock +2.0% net profit (covers STT/brokerage)
-            "stage1_trigger_pct": 28.0,     # Trail begins
-            "stage1_trail_gap": 12.0,       # 12.0% gap
-            "stage2_trigger_pct": 45.0,     # Super-runner engages
-            "stage2_trail_gap": 15.0,       # 15.0% gap
-            "stage3_trigger_pct": 70.0,     # Mega-gamma trail engages
+            "mid_profit_trigger_pct": 18.0, # Mid-stage profit lock: eliminates +18% to +28% dead zone
+            "mid_profit_lock_pct": 10.0,    # Immediately lock +10.0% on Exchange SL
+            "stage1_trigger_pct": 22.0,     # Trail begins right after Target 1
+            "stage1_trail_gap": 9.0,        # 9.0% gap
+            "stage2_trigger_pct": 38.0,     # Super-runner engages
+            "stage2_trail_gap": 12.0,       # 12.0% gap
+            "stage3_trigger_pct": 65.0,     # Mega-gamma trail engages
             "stage3_trail_gap": trail_gap,  # Trail behind peak up to +100%+
             "max_hold_minutes": max_hold,   # Theta-sensitive hold limit
         }
@@ -331,18 +333,20 @@ def get_hybrid_trailing_profile(
         max_hold = 18 if is_afternoon_theta_zone else 25
         return {
             "regime_profile": "VOLATILITY_DEFENSE",
-            "target_1_pct": 20.0,           # Swift partial profit taking
+            "target_1_pct": 16.0,           # Swift partial profit taking
             "target_1_ratio": 0.5,
             "target_pct": 35.0 if vix >= 18.0 else 30.0,  # Swift target before mean reversion
             "stop_loss_pct": min(-12.0, base_sl_pct),      # Tighter risk cut (-12.0%)
-            "breakeven_trigger_pct": 14.0,  # Early breakeven lock in choppy conditions
+            "breakeven_trigger_pct": 10.0,  # Early breakeven lock in choppy conditions
             "breakeven_lock_pct": 1.5,      # Cover brokerage + 1.5%
-            "stage1_trigger_pct": 22.0,     # Quick trail locks in profit
-            "stage1_trail_gap": 8.0,        # 8.0% gap
-            "stage2_trigger_pct": 32.0,     # Tighter runner lock
-            "stage2_trail_gap": 10.0,       # 10.0% gap
-            "stage3_trigger_pct": 48.0,     # Stage 3 trail
-            "stage3_trail_gap": 12.0,       # 12.0% gap
+            "mid_profit_trigger_pct": 14.0, # Mid-stage profit lock
+            "mid_profit_lock_pct": 7.0,
+            "stage1_trigger_pct": 18.0,     # Quick trail locks in profit
+            "stage1_trail_gap": 7.0,        # 7.0% gap
+            "stage2_trigger_pct": 28.0,     # Tighter runner lock
+            "stage2_trail_gap": 9.0,        # 9.0% gap
+            "stage3_trigger_pct": 45.0,     # Stage 3 trail
+            "stage3_trail_gap": 11.0,       # 11.0% gap
             "max_hold_minutes": max_hold,   # Quick exit before theta decay hits
         }
 
@@ -351,18 +355,20 @@ def get_hybrid_trailing_profile(
     max_hold = 25 if is_afternoon_theta_zone else 40
     return {
         "regime_profile": "BALANCED_NOMINAL",
-        "target_1_pct": 24.0,               # Target 1 partial scale
+        "target_1_pct": 18.0,               # Earlier Target 1 partial scale
         "target_1_ratio": 0.5,
         "target_pct": target_bal,           # Target 2 runner
         "stop_loss_pct": base_sl_pct if base_sl_pct != -16.0 else -14.0,
-        "breakeven_trigger_pct": 16.0,      # Noise-resistant breakeven trigger
+        "breakeven_trigger_pct": 12.0,      # Early breakeven trigger
         "breakeven_lock_pct": 2.0,          # Covers brokerage + STT + net profit
-        "stage1_trigger_pct": 25.0,
-        "stage1_trail_gap": 10.0,
-        "stage2_trigger_pct": 38.0,
-        "stage2_trail_gap": 12.0,
-        "stage3_trigger_pct": 58.0,
-        "stage3_trail_gap": 15.0,
+        "mid_profit_trigger_pct": 16.0,     # Mid-stage profit lock
+        "mid_profit_lock_pct": 8.0,
+        "stage1_trigger_pct": 20.0,
+        "stage1_trail_gap": 8.0,
+        "stage2_trigger_pct": 34.0,
+        "stage2_trail_gap": 10.0,
+        "stage3_trigger_pct": 55.0,
+        "stage3_trail_gap": 13.0,
         "max_hold_minutes": max_hold,
     }
 
@@ -533,6 +539,8 @@ async def monitor_live_positions_step():
                             "target_pct": profile["target_pct"],
                             "breakeven_trigger_pct": profile["breakeven_trigger_pct"],
                             "breakeven_lock_pct": profile["breakeven_lock_pct"],
+                            "mid_profit_trigger_pct": profile.get("mid_profit_trigger_pct", 18.0),
+                            "mid_profit_lock_pct": profile.get("mid_profit_lock_pct", 10.0),
                             "stage1_trigger_pct": profile["stage1_trigger_pct"],
                             "stage1_trail_gap": profile["stage1_trail_gap"],
                             "stage2_trigger_pct": profile["stage2_trigger_pct"],
@@ -596,21 +604,34 @@ async def monitor_live_positions_step():
                     pnl_inr = (ltp_val - entry_price) * net_qty
                     elapsed_mins = (now - entry_time).total_seconds() / 60.0
 
-                    # Hybrid Dynamic Ratcheting Trailing Stop-Loss
+                    # Hybrid Dynamic Ratcheting Trailing Stop-Loss (with Mid-Stage Profit Lock & 30m Time-Decay Tightening)
                     current_sl_pct = float(tracked.get("stop_loss_pct", -16.0))
                     prev_sl_pct = current_sl_pct
-                    be_trigger = float(tracked.get("breakeven_trigger_pct", 20.0))
+                    be_trigger = float(tracked.get("breakeven_trigger_pct", 12.0))
                     be_lock = float(tracked.get("breakeven_lock_pct", 2.0))
-                    st1_trigger = float(tracked.get("stage1_trigger_pct", 28.0))
-                    st1_gap = float(tracked.get("stage1_trail_gap", 12.0))
-                    st2_trigger = float(tracked.get("stage2_trigger_pct", 45.0))
-                    st2_gap = float(tracked.get("stage2_trail_gap", 15.0))
-                    st3_trigger = float(tracked.get("stage3_trigger_pct", 70.0))
-                    st3_gap = float(tracked.get("stage3_trail_gap", 18.0))
+                    mid_trigger = float(tracked.get("mid_profit_trigger_pct", 18.0))
+                    mid_lock = float(tracked.get("mid_profit_lock_pct", 10.0))
+                    time_tighten = 0.60 if (elapsed_mins >= 30.0 and pnl_pct > 5.0) else 1.0
+                    st1_trigger = float(tracked.get("stage1_trigger_pct", 22.0))
+                    st1_gap = round(float(tracked.get("stage1_trail_gap", 9.0)) * time_tighten, 2)
+                    st2_trigger = float(tracked.get("stage2_trigger_pct", 38.0))
+                    st2_gap = round(float(tracked.get("stage2_trail_gap", 12.0)) * time_tighten, 2)
+                    st3_trigger = float(tracked.get("stage3_trigger_pct", 65.0))
+                    st3_gap = round(float(tracked.get("stage3_trail_gap", 15.0)) * time_tighten, 2)
 
                     if peak_pct >= be_trigger and current_sl_pct < be_lock:
                         current_sl_pct = be_lock
                         logger.info(f"🔒 [LivePositionMonitor] Breakeven Lock activated for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
+
+                    if peak_pct >= mid_trigger and current_sl_pct < mid_lock:
+                        current_sl_pct = mid_lock
+                        logger.info(f"💰 [LivePositionMonitor] Mid-Stage Profit Lock activated for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
+
+                    if elapsed_mins >= 30.0 and peak_pct >= 12.0 and pnl_pct > 5.0:
+                        time_lock = round(peak_pct - 6.0, 2)
+                        if time_lock > current_sl_pct:
+                            current_sl_pct = time_lock
+                            logger.info(f"⏱️ [LivePositionMonitor] 30m Time-Decay Trail tightened for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
 
                     if peak_pct >= st3_trigger:
                         trail_sl_pct = round(peak_pct - st3_gap, 2)
@@ -674,8 +695,16 @@ async def monitor_live_positions_step():
                         if num_lots >= 2:
                             exit_lots = max(1, int(num_lots * t1_ratio))
                             partial_qty = exit_lots * lot_sz
+                            remaining_after_t1 = max(0, cur_qty - partial_qty)
                             exit_side = "SELL" if net_qty > 0 else "BUY"
                             logger.info(f"🎯 [LivePositionMonitor] TARGET 1 (+{pnl_pct:.1f}% >= +{t1_pct:.1f}%): Scaling out {partial_qty} of {cur_qty} qty for [{acct_id}] {tsym}")
+
+                            # Pre-reduce Exchange SL-L quantity BEFORE placing partial exit so Angel One
+                            # does not block/reject partial sell for margin or trigger a double-sell race.
+                            sl_prereduced = False
+                            if tracked.get("exchange_sl_id") and remaining_after_t1 > 0:
+                                await _sync_exchange_sl(max(current_sl_pct, be_lock), remaining_after_t1)
+                                sl_prereduced = True
 
                             from smart_execution import SmartExecutionEngine
                             exec_eng = SmartExecutionEngine(broker=broker, notifier=notifier)
@@ -699,7 +728,8 @@ async def monitor_live_positions_step():
                                 tracked["target_1_scaled"] = True
                                 tracked["quantity"] = max(0, cur_qty - scaled_qty)
                                 tracked["stop_loss_pct"] = max(current_sl_pct, be_lock)
-                                await _sync_exchange_sl(tracked["stop_loss_pct"], tracked["quantity"])
+                                if not sl_prereduced or tracked["quantity"] != remaining_after_t1:
+                                    await _sync_exchange_sl(tracked["stop_loss_pct"], tracked["quantity"])
                                 fill_p = float(part_res.get("executed_price") or ltp_val)
                                 part_pnl_inr = (fill_p - entry_price) * scaled_qty * (1 if net_qty > 0 else -1)
                                 if risk_engine:
@@ -716,6 +746,9 @@ async def monitor_live_positions_step():
                                     f"• *Remaining Runner*: {tracked['quantity']} Qty with SL locked at +{tracked['stop_loss_pct']:+.1f}%"
                                 )
                                 continue
+                            elif sl_prereduced:
+                                # Partial exit did not fill; restore Exchange SL back to full position qty
+                                await _sync_exchange_sl(current_sl_pct, cur_qty)
                         else:
                             single_lot_lock = 12.0 if "VOLATIL" in tracked.get("regime_profile", "") else 15.0
                             if current_sl_pct < single_lot_lock:
@@ -1211,21 +1244,36 @@ async def cloud_autonomous_pulse(trigger_cycle: bool = False):
         }
 
     broker_connected = False
-    funds_summary = {"availablecash": 0.0, "net": 0.0}
+    funds_summary = {"availablecash": 0.0, "net": 0.0, "utiliseddebits": 0.0}
     try:
-        broker = await asyncio.to_thread(get_broker_client, config.OWNER_EMAIL)
-        if broker and hasattr(broker, "is_connected") and "Mock" not in broker.__class__.__name__:
-            broker_connected = await asyncio.to_thread(broker.is_connected)
-            if broker_connected and hasattr(broker, "get_funds"):
-                f_res = await asyncio.to_thread(broker.get_funds)
-                if isinstance(f_res, dict) and f_res.get("status"):
-                    funds_summary = {
-                        "availablecash": float(f_res.get("availablecash") or 0.0),
-                        "net": float(f_res.get("net") or 0.0),
-                        "utiliseddebits": float(f_res.get("utiliseddebits") or 0.0),
-                    }
-                    if risk_engine and funds_summary["availablecash"] > 0:
-                        risk_engine.sync_with_capital(funds_summary["availablecash"])
+        active_clients = await asyncio.to_thread(get_all_active_broker_clients)
+        combined_cash = 0.0
+        combined_net = 0.0
+        combined_utilised = 0.0
+        for acct_id, acct_broker, _ in active_clients:
+            if acct_broker and hasattr(acct_broker, "is_connected") and "Mock" not in acct_broker.__class__.__name__:
+                conn = await asyncio.to_thread(acct_broker.is_connected)
+                if conn:
+                    broker_connected = True
+                    if hasattr(acct_broker, "get_funds"):
+                        f_res = await asyncio.to_thread(acct_broker.get_funds)
+                        if isinstance(f_res, dict) and f_res.get("status"):
+                            c_val = float(f_res.get("availablecash") or 0.0)
+                            n_val = float(f_res.get("net") or 0.0)
+                            u_val = float(f_res.get("utiliseddebits") or 0.0)
+                            combined_cash += c_val
+                            combined_net += n_val
+                            combined_utilised += u_val
+                            if risk_engine and c_val > 0:
+                                risk_engine.sync_account_capital(acct_id, c_val)
+        if combined_cash > 0 or combined_net > 0:
+            funds_summary = {
+                "availablecash": round(combined_cash, 2),
+                "net": round(combined_net, 2),
+                "utiliseddebits": round(combined_utilised, 2),
+            }
+            if risk_engine and combined_cash > 0:
+                risk_engine.sync_with_capital(combined_cash)
     except Exception as e:
         logger.debug(f"Cloud pulse broker check error: {e}")
 
@@ -3058,6 +3106,41 @@ async def get_fitt_shadow_leaderboard(date: Optional[str] = None, user: dict = D
     from fitt_engine import fitt_engine
     return fitt_engine.get_leaderboard(date_str=date)
 
+@app.get("/api/observatory/fitt/compare")
+async def compare_fitt_vs_core_revenue(symbol: str = "NIFTY", bars_limit: int = 150, user: dict = Depends(get_current_user)):
+    """
+    Runs a shadow head-to-head revenue comparison on cached 5-minute intraday bars between:
+    1) UPGRADED_CORE_ENGINE (Tier 1 + Tier 2 directional rules)
+    2) FITT_LEAN_HYBRID_4 (top 4 single-leg + debit spread structures)
+    3) FITT_FULL_DYNAMIC_10 (all 10 single-leg & multi-leg structures)
+    Strictly Shadow/Observatory — zero live orders.
+    """
+    import glob
+    import pandas as pd
+    from fitt_engine import fitt_engine
+    sym = symbol.upper().replace("NSE:", "").replace("NFO:", "")
+    cache_map = {"NIFTY": "NSEI_5m.csv", "BANKNIFTY": "NSEBANK_5m.csv", "FINNIFTY": "CNXFIN_5m.csv", "MIDCPNIFTY": "NIFTY_MID_SELECT.NS_5m.csv"}
+    fname = cache_map.get(sym, "NSEI_5m.csv")
+    cache_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cache", fname)
+    if not os.path.exists(cache_path):
+        matches = glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cache", "*5m*.csv"))
+        if not matches:
+            return {"status": "error", "message": f"No cached 5m bars found for {sym}"}
+        cache_path = matches[0]
+    df = pd.read_csv(cache_path, index_col=0, parse_dates=True).tail(max(30, min(500, bars_limit)))
+    bars = [
+        {
+            "timestamp": ts.isoformat(),
+            "open": float(row["Open"]),
+            "high": float(row["High"]),
+            "low": float(row["Low"]),
+            "close": float(row["Close"]),
+            "volume": float(row.get("Volume", 5000) or 5000),
+        }
+        for ts, row in df.iterrows()
+    ]
+    return await asyncio.to_thread(fitt_engine.compare_systems_for_max_revenue, sym, bars, 15.5, 2.0)
+
 @app.get("/api/observatory/fitt/prescription/{symbol}")
 async def get_fitt_shadow_prescription(
     symbol: str = "NIFTY",
@@ -4717,7 +4800,8 @@ async def _execute_autopilot_locked(
             if isinstance(funds_info, dict) and funds_info.get("status"):
                 avail_cash_cached = float(funds_info.get("availablecash") or 0.0)
                 if avail_cash_cached > 0:
-                    risk_engine.sync_with_capital(avail_cash_cached)
+                    # Sync primary account cap independently (never shrink global multi-account daily loss limit)
+                    risk_engine.sync_account_capital(config.ANGEL_CLIENT_ID or "PRIMARY", avail_cash_cached)
                     conf_val = float(analysis.get("confidence") or 70.0)
                     sizing_res = risk_engine.calculate_compounded_position_size(
                         available_cash=avail_cash_cached,
@@ -4972,8 +5056,8 @@ async def _execute_autopilot_locked(
             acct_quantity = acct_lots * lot_size
             sizing_pct = sizing_res.get("sizing_pct", 0.98 if conf >= 80.0 else 0.50) if acct_cash > 0 and risk_engine else (0.98 if conf >= 80.0 else 0.50)
             acct_risk_cap = round(acct_cash * sizing_pct, 2) if acct_cash > 0 else float(getattr(config, "MAX_POSITION_SIZE", 50000.0) or 50000.0)
-            if acct_cash > 0 and acct_cash <= 10000.0:
-                acct_risk_cap = round(acct_cash * 0.98, 2)  # Floor for Doss to always fund 1 lot
+            if acct_cash > 0 and acct_cash <= 15000.0:
+                acct_risk_cap = round(acct_cash * 0.98, 2)  # Floor for Doss (<= ₹15k) to always fund 1 lot
             acct_max_budget = min(acct_risk_cap, acct_cash * 0.98) if acct_cash > 0 else acct_risk_cap * 0.98
 
             if ltp_val > 0 and (ltp_val * acct_quantity > acct_max_budget):
@@ -5115,6 +5199,8 @@ async def _execute_autopilot_locked(
                     "target_pct": profile["target_pct"],
                     "breakeven_trigger_pct": profile["breakeven_trigger_pct"],
                     "breakeven_lock_pct": profile["breakeven_lock_pct"],
+                    "mid_profit_trigger_pct": profile.get("mid_profit_trigger_pct", 18.0),
+                    "mid_profit_lock_pct": profile.get("mid_profit_lock_pct", 10.0),
                     "stage1_trigger_pct": profile["stage1_trigger_pct"],
                     "stage1_trail_gap": profile["stage1_trail_gap"],
                     "stage2_trigger_pct": profile["stage2_trigger_pct"],

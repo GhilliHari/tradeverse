@@ -229,9 +229,17 @@ def get_all_active_broker_clients():
 
     accounts = config.get_angel_accounts()
     active_clients = []
+    created_new_count = 0
     for acc in accounts:
         if acc.get("active", False) and acc.get("client_id") and acc.get("api_key"):
+            cid = (acc.get("client_id") or "").strip()
+            was_cached = f"angel_account_{cid}" in BROKER_CACHE
+            if not was_cached and created_new_count > 0:
+                import time as _time
+                _time.sleep(1.2)  # Stagger fresh SmartAPI logins to prevent rate-limit errors
             client = get_angel_client_for_account(acc)
+            if not was_cached:
+                created_new_count += 1
             account_id = acc.get("account_id") or acc.get("client_id")
             active_clients.append((account_id, client, acc))
 

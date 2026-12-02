@@ -491,6 +491,17 @@ SEED_JOURNAL = [
             "3. Capital-Aware Shadow Observatory Validation First: All 10 strategy types (ITM Momentum, ATM Breakout, OTM Gamma Booster, GEX/VWAP Mean Reversion, Directional Debit Spread, Long Vol Strangle, Credit Spread Income, Iron Condor, Iron Fly Pin, and 1x2 Ratio Backspread) run strictly in Shadow/Observatory mode for virtual Doss (₹10.6k) and Daya (₹50k) accounts with realistic NSE F&O multi-leg brokerage/STT deductions before any live promotion."
         ),
         "metadata": {"author": "architect", "rule_type": "fitt_dynamic_strategy_matrix", "priority": "critical", "date": "2026-12-02"}
+    },
+    {
+        "id": "journal_rule_20261202_intraday_audit_tier1_tier2_fixes",
+        "document": (
+            "Trader Rule #32 (02-Dec-2026 Intraday Post-Mortem & Tier 1/2 Optimization) — Strict 82% Lunch-Lull Lockout, Per-Account Breaker Isolation, Mid-Stage +10% TSL Lock & Pre-Exit SL Reduction:\n"
+            "1. Strict Lunch-Lull 82% Gate: risk_engine.validate_order() must enforce conf >= 82.0 during 11:30–13:15 IST directly rather than accepting the 75% early-ORB is_high_conviction flag (which allowed a 12:02 IST 78% midday whipsaw loss of -₹2,739.75).\n"
+            "2. Multi-Account Capital & Breaker Isolation + ₹15k Floor: /api/cloud/pulse must sync global daily_loss_limit to combined Doss + Daya capital, _execute_autopilot_locked must sync only per-account capital, and Doss's 1-lot floor is raised to ₹15,000 so 68–79% setups are not skipped.\n"
+            "3. Eliminating the +18% to +28% TSL Dead Zone & Safe Partial Scale-Out: Lowered Breakeven Lock to +12% (+2% SL), added a Mid-Stage Profit Lock at +18% (+10% Exchange SL), moved Target 1 to +20%, added 30-minute time-decay trail tightening (-40% gap), and pre-reduced Exchange SL-L quantity BEFORE placing Target-1 partial exit orders.\n"
+            "4. Cloud Hygiene & Head-to-Head Revenue Comparator: Persisted Daya's 10.0.0.107/24 secondary IP via systemd ExecStartPre drop-in, enforced 48-hour RSS recency in news_scraper.py, cached unavailable optional ML imports (torch/gymnasium/pykalman), staggered fresh SmartAPI logins by 1.2s, and added /api/observatory/fitt/compare to benchmark Upgraded Core vs. FITT Lean Hybrid vs. FITT Full 10 for max net revenue."
+        ),
+        "metadata": {"author": "post_mortem", "rule_type": "intraday_tier1_tier2_optimization", "priority": "critical", "date": "2026-12-02"}
     }
 ]
 

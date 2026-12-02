@@ -25,7 +25,7 @@ echo "Step 1: Pushing latest code to GitHub repository..."
 cd "$APP_DIR"
 git diff --quiet || {
     echo "Staging local modifications..."
-    git add backend/config.py backend/angel_client.py backend/broker_factory.py backend/smart_execution.py backend/risk_engine.py backend/kill_switch.py backend/auth_middleware.py backend/telegram_bot_service.py backend/redis_manager.py backend/main.py backend/rag_engine.py || true
+    git add backend/config.py backend/angel_client.py backend/broker_factory.py backend/smart_execution.py backend/risk_engine.py backend/kill_switch.py backend/auth_middleware.py backend/telegram_bot_service.py backend/redis_manager.py backend/main.py backend/rag_engine.py backend/fitt_engine.py backend/simulation_engine.py backend/news_scraper.py backend/agent_layer.py || true
     git commit -m "chore(cloud): sync hardened execution and multi-account configuration" || true
 }
 # Push to origin main if remote exists
@@ -40,11 +40,11 @@ echo "Step 2: Syncing credentials (.env) to Oracle Cloud ($VM_IP)..."
 scp -i "$SSH_KEY" -o ConnectTimeout=10 -o StrictHostKeyChecking=no "$APP_DIR/backend/.env" opc@"$VM_IP":~/tradeverse/backend/.env
 echo "✅ Credentials synchronized successfully."
 
-# 4. Activate OCI Secondary Network Interface (10.0.0.107 for Daya)
+# 4. Activate & Persist OCI Secondary Network Interface (10.0.0.107 -> 129.225.113.39 for Daya)
 echo ""
-echo "Step 3: Configuring OCI network interfaces on Cloud VM..."
-ssh -i "$SSH_KEY" -o ConnectTimeout=10 -o StrictHostKeyChecking=no opc@"$VM_IP" "sudo oci-network-config configure 2>/dev/null || sudo ip addr add 10.0.0.107/24 dev ens3 2>/dev/null || true"
-echo "✅ Secondary network interface active."
+echo "Step 3: Configuring & persisting OCI secondary IP (10.0.0.107) on Cloud VM..."
+ssh -i "$SSH_KEY" -o ConnectTimeout=10 -o StrictHostKeyChecking=no opc@"$VM_IP" "sudo ip addr replace 10.0.0.107/24 dev ens3 && sudo mkdir -p /etc/systemd/system/tradeverse.service.d && printf '[Service]\nExecStartPre=-/sbin/ip addr replace 10.0.0.107/24 dev ens3\n' | sudo tee /etc/systemd/system/tradeverse.service.d/secondary-ip.conf >/dev/null && sudo systemctl daemon-reload"
+echo "✅ Secondary network interface (10.0.0.107) active and persisted across reboots."
 
 # 5. Pull latest code on Cloud VM
 echo ""
