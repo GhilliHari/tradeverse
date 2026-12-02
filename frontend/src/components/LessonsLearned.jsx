@@ -359,6 +359,18 @@ const LessonsLearned = () => {
                 { title: "Partial-Fill Protection & Non-Blocking Async Fan-Out", detail: "Fixed zero filledshares reporting as 100% filled, offloaded SmartExecutionEngine broker I/O to threads, returned PARTIAL_FILL with true broker fill prices, and restricted emergency MARKET exit fallbacks strictly to remaining unfilled quantity." },
                 { title: "Thread-Safe Source-IP Sessions & Multi-Account Kill Switch", detail: "Replaced global requests.request patching with per-instance bound HTTP sessions, expanded /api/broker/emergency & Telegram /close_all across all active accounts (cancelling STOPLOSS varieties), unified the persistent per-account RiskEngine singleton, and stripped secrets from settings.json & API responses." }
             ]
+        },
+        {
+            category: "24. EXPONENTIAL FITT DYNAMIC STRATEGY MATRIX — SHADOW OBSERVATORY (02-DEC-2026)",
+            icon: Layers,
+            color: "text-cyan-400",
+            borderColor: "border-cyan-500/20",
+            bgColor: "bg-cyan-500/5",
+            items: [
+                { title: "1,500-Cell FITT Matrix (5 Frequency × 5 Intensity × 6 Time × 10 Strategy Types)", detail: "Engineered backend/fitt_engine.py to dynamically adapt Frequency (0–10 trades/day + house-money bonus + 4x NSE fee gate), Intensity (Fractional Kelly + Winner Pyramiding + loss-streak deload), Time (6 intraday/DTE windows + stall exits), and 10 single-leg & multi-leg option structures across NIFTY, BANKNIFTY, FINNIFTY, and MIDCPNIFTY." },
+                { title: "Dynamic SL, Multi-Stage TSL & Bayesian Win-Rate vs. R:R Optimizer", detail: "Computes ATR/VIX/DTE-calibrated Stop-Loss, Breakeven + Stage 1/2/3 Trailing Stop-Loss ladders, dynamic Target-1/Target-2 R:R ratios, and empirical Bayesian Win-Rate vs. R:R Expectancy (R) & Kelly fraction per (strategy, regime) cell." },
+                { title: "Shadow-Only Multi-Account Leaderboard (Zero Live Impact)", detail: "Runs strictly inside Observatory shadow mode for virtual Doss (₹10.6k: single-leg + debit spreads) and Daya (₹50k: full 10-strategy library including Credit Spreads, Iron Condor, Iron Fly, and 1x2 Ratio Backspread) with full NSE F&O brokerage/STT deduction." }
+            ]
         }
     ];
 

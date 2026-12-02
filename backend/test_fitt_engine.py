@@ -1,0 +1,183 @@
+"""
+Unit & Multi-Regime Shadow Verification Suite for Tradeverse FITT Engine
+Verifies:
+1. Strict SHADOW_OBSERVATORY isolation (zero live orders)
+2. 1,500-cell combinatorial FITT matrix (5F x 5I x 6T x 10 Types) across all 4 NSE F&O indices
+3. Dynamic SL, Multi-Stage TSL, Trade Frequency, Intensity/Pyramiding, R:R, and Win-Rate vs. R:R Kelly math
+4. Account-aware margin routing (Doss ₹10.6k vs Daya ₹50k)
+5. Multi-regime intraday shadow backtest across all 10 strategies
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
+
+from fitt_engine import (
+    EXECUTION_MODE,
+    FITTStrategyEngine,
+    INDEX_SPECS,
+    STRATEGY_LIBRARY,
+    MarketTelemetry,
+)
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+class TestFITTStrategyEngine(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.engine = FITTStrategyEngine(data_dir=self.tmpdir.name)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_strict_shadow_mode_and_combinatorial_space(self):
+        self.assertEqual(self.engine.execution_mode, "SHADOW_OBSERVATORY")
+        self.assertEqual(EXECUTION_MODE, "SHADOW_OBSERVATORY")
+        self.assertEqual(len(STRATEGY_LIBRARY), 10)
+        self.assertEqual(set(INDEX_SPECS.keys()), {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"})
+
+        now = datetime(2026, 12, 2, 10, 30, tzinfo=IST)
+        tel = MarketTelemetry(
+            symbol="NIFTY",
+            timestamp=now.isoformat(),
+            spot_price=25680.0,
+            vix=15.8,
+            adx=31.0,
+            ema_slope_pct=0.14,
+            vwap_distance_pct=0.28,
+            vwap_crosses_today=1,
+            rsi=64.0,
+            bias="BULLISH",
+            signal_confidence=0.82,
+            dte_days=3.0,
+            constituent_alignment=0.75,
+        )
+        presc = self.engine.generate_fitt_prescription(tel, now_ist=now)
+        self.assertEqual(presc["execution_mode"], "SHADOW_OBSERVATORY")
+        self.assertEqual(presc["combinatorial_space"]["total_matrix_combinations"], 1500)
+        self.assertEqual(len(presc["strategy_matrix"]), 10)
+
+    def test_account_capital_routing_doss_vs_daya(self):
+        now = datetime(2026, 12, 2, 12, 15, tzinfo=IST)  # Lunch harvest window
+        tel = MarketTelemetry(
+            symbol="NIFTY",
+            timestamp=now.isoformat(),
+            spot_price=25700.0,
+            vix=16.5,
+            iv_percentile=68.0,
+            adx=15.0,
+            ema_slope_pct=0.01,
+            vwap_distance_pct=0.08,
+            vwap_crosses_today=4,
+            rsi=51.0,
+            bias="NEUTRAL",
+            signal_confidence=0.70,
+            dte_days=2.0,
+        )
+        presc = self.engine.generate_fitt_prescription(tel, now_ist=now)
+        by_type = {row["strategy_type"]: row for row in presc["strategy_matrix"]}
+
+        # Credit Spread, Iron Condor, Iron Fly, Ratio Backspread require >= ₹36k -> Daya only
+        for multileg_credit in ("CREDIT_SPREAD_INCOME", "IRON_CONDOR_THETA", "IRON_FLY_PIN", "RATIO_BACKSPREAD_CONVEX"):
+            self.assertIn("DAYA_SHADOW", by_type[multileg_credit]["eligible_accounts"])
+            self.assertNotIn("DOSS_SHADOW", by_type[multileg_credit]["eligible_accounts"])
+
+        # Debit spread & OTM gamma fit both Doss and Daya
+        self.assertIn("DOSS_SHADOW", by_type["DIRECTIONAL_DEBIT_SPREAD"]["eligible_accounts"])
+        self.assertIn("DAYA_SHADOW", by_type["DIRECTIONAL_DEBIT_SPREAD"]["eligible_accounts"])
+        self.assertIn("DOSS_SHADOW", by_type["OTM_GAMMA_BOOSTER"]["eligible_accounts"])
+
+    def test_dynamic_sl_tsl_rr_and_wr_vs_rr_adaptation(self):
+        # Compare low-VIX range vs high-VIX trending vs 0DTE expiry
+        t_morning = datetime(2026, 12, 2, 10, 15, tzinfo=IST)
+        t_lunch = datetime(2026, 12, 2, 12, 15, tzinfo=IST)
+
+        tel_low_vix = MarketTelemetry(
+            symbol="BANKNIFTY", timestamp=t_morning.isoformat(), spot_price=63600.0,
+            vix=12.0, atr_pct=0.18, adx=32.0, ema_slope_pct=0.15, bias="BULLISH", signal_confidence=0.84, dte_days=5.0
+        )
+        tel_high_vix = MarketTelemetry(
+            symbol="BANKNIFTY", timestamp=t_lunch.isoformat(), spot_price=63600.0,
+            vix=21.0, atr_pct=0.40, adx=16.0, ema_slope_pct=0.02, bias="NEUTRAL", signal_confidence=0.66, dte_days=0.6
+        )
+
+        rr_trend = self.engine.build_dynamic_rr_and_tsl("ITM_MOMENTUM_BUY", "TREND_EXPANSION", "MORNING_TREND", tel_low_vix)
+        rr_chop = self.engine.build_dynamic_rr_and_tsl("GEX_VWAP_MEAN_REVERT", "RANGE_MEAN_REVERT", "LUNCH_HARVEST", tel_high_vix)
+        rr_gamma = self.engine.build_dynamic_rr_and_tsl("OTM_GAMMA_BOOSTER", "TREND_EXPANSION", "POWER_HOUR_GAMMA", tel_high_vix)
+
+        # SL, TSL, R:R, and hold time all differ dynamically
+        self.assertNotEqual(rr_trend.sl_pct, rr_chop.sl_pct)
+        self.assertNotEqual(rr_trend.rr_ratio, rr_gamma.rr_ratio)
+        self.assertGreater(rr_gamma.rr_ratio, rr_chop.rr_ratio)  # Convex gamma needs much higher R:R than mean reversion
+        self.assertGreater(rr_chop.expected_win_rate, rr_gamma.expected_win_rate)  # Mean reversion has higher WR
+        self.assertGreater(rr_trend.tsl_stage2_trigger_pct, rr_trend.tsl_stage1_trigger_pct)
+        self.assertGreater(rr_trend.tsl_stage3_trigger_pct, rr_trend.tsl_stage2_trigger_pct)
+        # Positive Win-Rate vs R:R expectancy equilibrium
+        self.assertAlmostEqual(rr_trend.breakeven_win_rate, round(1.0 / (1.0 + rr_trend.rr_ratio), 4), places=3)
+
+    def test_dynamic_frequency_house_money_and_deload(self):
+        # Normal trend -> ACTIVE_ROTATION
+        f_base = self.engine.resolve_frequency_mode("TREND_EXPANSION", "MORNING_TREND", account_pnl_pct=0.0, loss_streak=0)
+        # House money (+6% today) -> COMPOUND_RUNNER with bonus trades
+        f_house = self.engine.resolve_frequency_mode("TREND_EXPANSION", "MORNING_TREND", account_pnl_pct=6.5, loss_streak=0)
+        # Loss streak >= 3 -> REST_RECOVERY (0 trades)
+        f_rest = self.engine.resolve_frequency_mode("TREND_EXPANSION", "MORNING_TREND", account_pnl_pct=-3.5, loss_streak=3)
+
+        self.assertGreater(f_house["max_trades_day"], f_base["max_trades_day"])
+        self.assertTrue(f_house["house_money_unlocked"])
+        self.assertEqual(f_rest["frequency_mode"], "REST_RECOVERY")
+        self.assertEqual(f_rest["max_trades_day"], 0)
+
+        # Intensity deload after 2 losses vs pyramid max on high conviction
+        i_pyr = self.engine.resolve_intensity_mode(0.84, 0.45, 0.30, account_pnl_pct=2.0, loss_streak=0, supports_pyramiding=True)
+        i_deload = self.engine.resolve_intensity_mode(0.84, 0.45, 0.30, account_pnl_pct=-4.5, loss_streak=2, supports_pyramiding=True)
+        self.assertEqual(i_pyr["intensity_mode"], "PYRAMID_MAX")
+        self.assertTrue(i_pyr["pyramid_allowed"])
+        self.assertEqual(i_deload["intensity_mode"], "DEFENSIVE_DELOAD")
+        self.assertTrue(i_deload["deload_active"])
+        self.assertLess(i_deload["initial_capital_pct"], i_pyr["initial_capital_pct"])
+
+    def test_multi_regime_shadow_backtest_all_ten_strategies(self):
+        """Replays a realistic 72-bar (09:20-15:20) trending + midday-range + power-hour breakout day."""
+        start = datetime(2026, 12, 2, 9, 20, tzinfo=IST)
+        bars = []
+        price = 25650.0
+        for i in range(73):
+            dt = start + timedelta(minutes=5 * i)
+            if i < 20:
+                # Morning trend rally (+0.9%)
+                delta = 11.5 if i % 4 != 3 else -4.0
+            elif i < 46:
+                # Lunch lull sideways chop around 25820
+                delta = 8.0 if i % 2 == 0 else -7.5
+            else:
+                # Afternoon power-hour breakout rally
+                delta = 14.0 if i % 5 != 4 else -5.0
+            o = price
+            c = round(price + delta, 2)
+            h = round(max(o, c) + 12.0, 2)
+            l = round(min(o, c) - 10.0, 2)
+            bars.append({"timestamp": dt.isoformat(), "open": o, "high": h, "low": l, "close": c, "volume": 5000})
+            price = c
+
+        lb = self.engine.run_shadow_backtest_from_bars("NIFTY", bars, vix=15.5, dte_days=1.0)
+        self.assertEqual(lb["execution_mode"], "SHADOW_OBSERVATORY")
+        self.assertEqual(len(lb["leaderboard"]), 10)
+        self.assertGreater(lb["total_completed_shadow_trades"], 5)
+        # Verify EOD 15:20 closed all shadow positions cleanly
+        self.assertEqual(lb["total_open_shadow_trades"], 0)
+        # Verify both accounts participated
+        self.assertIn("DOSS_SHADOW", lb["accounts"])
+        self.assertIn("DAYA_SHADOW", lb["accounts"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

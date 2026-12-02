@@ -513,6 +513,56 @@ class SimulationEngine:
                 except Exception as p_err:
                     logger.warning(f"Could not log paper trade for {symbol}: {p_err}")
 
+            # Run FITT 10-Strategy Dynamic Shadow Evaluation (Observatory-only, zero live impact)
+            fitt_shadow_summary = None
+            try:
+                from fitt_engine import fitt_engine, MarketTelemetry, _compute_dte_days, _ist_now
+                now_ist = _ist_now()
+                today_bars = df_5m[df_5m.index.date == latest_bar_ts.date()] if hasattr(latest_bar_ts, "date") else df_5m.tail(30)
+                if len(today_bars) == 0:
+                    today_bars = df_5m.tail(30)
+                ema_slope_pct = ((float(latest['EMA_9']) - float(latest['EMA_21'])) / max(1.0, spot_price)) * 100.0
+                vwap_val = float(latest['VWAP']) if float(latest['VWAP']) > 0 else spot_price
+                vwap_dist_pct = ((spot_price - vwap_val) / max(1.0, vwap_val)) * 100.0
+                above_series = today_bars['Close'] >= today_bars['VWAP']
+                vwap_crosses = int((above_series != above_series.shift(1)).sum()) - 1
+                vwap_crosses = max(0, vwap_crosses)
+                atr_pct = (atr_14 / max(1.0, spot_price)) * 100.0
+                recent_c = today_bars['Close'].tail(15)
+                bb_squeeze = min(1.5, float(recent_c.std() / max(1e-6, recent_c.mean())) / 0.0025) if len(recent_c) >= 5 else 1.0
+                adx_proxy = min(55.0, max(10.0, abs(ema_slope_pct) * 180.0 + (12.0 if vwap_crosses <= 2 else 0.0)))
+                bias_dir = "BULLISH" if signal == "BUY_CE" else ("BEARISH" if signal == "BUY_PE" else ("BULLISH" if ema_slope_pct > 0.03 else ("BEARISH" if ema_slope_pct < -0.03 else "NEUTRAL")))
+                tel = MarketTelemetry(
+                    symbol=symbol.upper(),
+                    timestamp=now_ist.isoformat(),
+                    spot_price=spot_price,
+                    vix=live_vix,
+                    atr_pct=max(0.08, atr_pct),
+                    adx=adx_proxy,
+                    ema_slope_pct=ema_slope_pct,
+                    vwap_distance_pct=vwap_dist_pct,
+                    vwap_crosses_today=vwap_crosses,
+                    rsi=float(latest['RSI']),
+                    bb_squeeze_ratio=bb_squeeze,
+                    bias=bias_dir,
+                    signal_confidence=confidence,
+                    dte_days=_compute_dte_days(symbol, now_ist),
+                    constituent_alignment=float((model_scores or {}).get("component_lead", 0.0) or 0.0),
+                )
+                fitt_res = fitt_engine.step_shadow_observatory(tel, now_ist=now_ist, shadow_all_ten=True)
+                fitt_shadow_summary = {
+                    "execution_mode": fitt_res["execution_mode"],
+                    "regime": fitt_res["regime"],
+                    "time_window": fitt_res["time_window"],
+                    "entered_count": fitt_res["entered_count"],
+                    "exited_count": fitt_res["exited_count"],
+                    "open_shadow_count": fitt_res["open_shadow_count"],
+                    "top_doss": fitt_res["prescription"]["account_prescriptions"].get("DOSS_SHADOW", {}).get("top_strategy"),
+                    "top_daya": fitt_res["prescription"]["account_prescriptions"].get("DAYA_SHADOW", {}).get("top_strategy"),
+                }
+            except Exception as fitt_err:
+                logger.debug(f"FITT shadow step skipped for {symbol}: {fitt_err}")
+
             prediction = {
                 "timestamp": datetime.now().isoformat(),
                 "paper_trade_id": paper_trade_id,
@@ -530,6 +580,7 @@ class SimulationEngine:
                     "regime": regime,
                     "order_book": self._simulate_order_book(spot_price)
                 },
+                "fitt_shadow": fitt_shadow_summary,
                 "actual_outcome": None,  # Will be filled later
                 "status": "PENDING"
             }

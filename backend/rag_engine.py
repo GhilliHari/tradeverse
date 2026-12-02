@@ -481,6 +481,16 @@ SEED_JOURNAL = [
             "4. Multi-Account Liquidation, Persistent Per-Account Risk & Secret Hygiene: Emergency liquidation (/api/broker/emergency & Telegram /close_all) must fan out across all active accounts, cancel all order varieties (including STOPLOSS), and share a single persistent RiskEngine singleton. Never write secrets into settings.json or return unmasked credentials from /api/settings; enforce fail-closed auth on remote/proxied requests in LIVE mode."
         ),
         "metadata": {"author": "post_mortem", "rule_type": "real_money_execution_hardening", "priority": "critical", "date": "2026-12-01"}
+    },
+    {
+        "id": "journal_rule_20261202_fitt_dynamic_strategy_matrix",
+        "document": (
+            "Trader Rule #31 (02-Dec-2026 Quantitative Expansion) — Exponential FITT (Frequency, Intensity, Time, Type) Shadow Strategy Matrix:\n"
+            "1. Combinatorial Regime Adaptation (5 x 5 x 6 x 10 = 1,500 Playbooks): Because no two trading sessions share identical volatility or trend structure, Tradeverse evaluates a full FITT matrix across NIFTY, BANKNIFTY, FINNIFTY, and MIDCPNIFTY: 5 Frequency modes (REST_RECOVERY to COMPOUND_RUNNER with house-money unlocks & 4x NSE fee gates), 5 Intensity modes (Fractional Kelly sizing + Winner Pyramiding + automatic loss-streak deload), 6 Time windows (09:20 ORB through 15:15 late pin), and 10 single-leg & multi-leg option structures.\n"
+            "2. Fully Dynamic Risk-Reward & Win-Rate vs. R:R Optimization: Stop-Loss (ATR/VIX/DTE calibrated), Multi-Stage Trailing Stop-Loss (Breakeven + Stage 1/2/3 ratchets), Target-1 scale-out, Target-2 runner, Max-Hold & Stall exits, R:R ratio, and Bayesian Win-Rate vs. R:R Expectancy/Kelly all adapt dynamically per regime and strategy type.\n"
+            "3. Capital-Aware Shadow Observatory Validation First: All 10 strategy types (ITM Momentum, ATM Breakout, OTM Gamma Booster, GEX/VWAP Mean Reversion, Directional Debit Spread, Long Vol Strangle, Credit Spread Income, Iron Condor, Iron Fly Pin, and 1x2 Ratio Backspread) run strictly in Shadow/Observatory mode for virtual Doss (₹10.6k) and Daya (₹50k) accounts with realistic NSE F&O multi-leg brokerage/STT deductions before any live promotion."
+        ),
+        "metadata": {"author": "architect", "rule_type": "fitt_dynamic_strategy_matrix", "priority": "critical", "date": "2026-12-02"}
     }
 ]
 

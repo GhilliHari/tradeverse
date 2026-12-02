@@ -3049,6 +3049,79 @@ async def get_observatory_pattern_analytics(days: int = 90, user: dict = Depends
     """
     return simulation_engine.get_pattern_analytics(days=days)
 
+@app.get("/api/observatory/fitt/leaderboard")
+async def get_fitt_shadow_leaderboard(date: Optional[str] = None, user: dict = Depends(get_current_user)):
+    """
+    Returns the Observatory Shadow-Only FITT 10-Strategy Leaderboard (Win Rate vs. R:R,
+    Expectancy in R, Profit Factor, Net P&L after NSE F&O fees) across Doss & Daya shadow accounts.
+    """
+    from fitt_engine import fitt_engine
+    return fitt_engine.get_leaderboard(date_str=date)
+
+@app.get("/api/observatory/fitt/prescription/{symbol}")
+async def get_fitt_shadow_prescription(
+    symbol: str = "NIFTY",
+    spot: Optional[float] = None,
+    vix: Optional[float] = None,
+    adx: float = 24.0,
+    confidence: float = 0.72,
+    bias: str = "NEUTRAL",
+    user: dict = Depends(get_current_user),
+):
+    """
+    Returns the live dynamic FITT Matrix (Frequency x Intensity x Time x Type) with dynamic
+    SL, multi-stage TSL, R:R ratio, and Win-Rate vs. R:R Kelly expectancy across all 10 strategies.
+    Strictly Shadow/Observatory — zero live order execution.
+    """
+    from fitt_engine import fitt_engine, MarketTelemetry, _compute_dte_days, _ist_now
+    sym = symbol.upper().replace("NSE:", "").replace("NFO:", "")
+    now_ist = _ist_now()
+    eff_spot = float(spot or 0.0)
+    if eff_spot <= 0:
+        defaults = {"NIFTY": 25680.0, "BANKNIFTY": 63600.0, "FINNIFTY": 30500.0, "MIDCPNIFTY": 14500.0}
+        eff_spot = defaults.get(sym, 25680.0)
+    eff_vix = float(vix or 15.8)
+    tel = MarketTelemetry(
+        symbol=sym,
+        timestamp=now_ist.isoformat(),
+        spot_price=eff_spot,
+        vix=eff_vix,
+        adx=adx,
+        bias=bias.upper(),
+        signal_confidence=max(0.15, min(0.98, confidence)),
+        dte_days=_compute_dte_days(sym, now_ist),
+    )
+    return fitt_engine.generate_fitt_prescription(tel, now_ist=now_ist)
+
+@app.post("/api/observatory/fitt/shadow_step")
+async def trigger_fitt_shadow_step(
+    symbol: str = "NIFTY",
+    spot: float = 25680.0,
+    vix: float = 15.8,
+    adx: float = 26.0,
+    bias: str = "BULLISH",
+    confidence: float = 0.76,
+    user: dict = Depends(get_current_user),
+):
+    """
+    Runs a single Shadow Observatory evaluation tick across all 10 FITT strategy types
+    for virtual Doss & Daya accounts. Strictly virtual — never places live orders.
+    """
+    from fitt_engine import fitt_engine, MarketTelemetry, _compute_dte_days, _ist_now
+    sym = symbol.upper().replace("NSE:", "").replace("NFO:", "")
+    now_ist = _ist_now()
+    tel = MarketTelemetry(
+        symbol=sym,
+        timestamp=now_ist.isoformat(),
+        spot_price=spot,
+        vix=vix,
+        adx=adx,
+        bias=bias.upper(),
+        signal_confidence=max(0.15, min(0.98, confidence)),
+        dte_days=_compute_dte_days(sym, now_ist),
+    )
+    return fitt_engine.step_shadow_observatory(tel, now_ist=now_ist, shadow_all_ten=True)
+
 @app.post("/api/observatory/backfill")
 async def trigger_observatory_backfill(days: int = 14, push_github: bool = True, user: dict = Depends(get_current_user)):
     """
