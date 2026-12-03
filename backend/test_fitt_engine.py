@@ -272,6 +272,53 @@ class TestFITTStrategyEngine(unittest.TestCase):
         self.assertEqual(st["current_daily_loss"], 0.0)
         self.assertEqual(st["trades_today_by_account"], {})
 
+    def test_five_pct_risk_per_trade_sizing_cap(self):
+        from risk_engine import RiskEngine
+
+        re = RiskEngine(daily_loss_limit=5000.0, max_position_size=50000.0, max_open_positions=1, persist=False)
+
+        # 1. Daya (₹40,481) with ₹141.25 x 65 option (-16% SL, 85% conf):
+        # 5% risk = ₹2,024; 1 lot risk = ₹1,469; 2 lots = ₹2,938 > ₹2,024 => MUST size strictly to 1 lot
+        daya_dec3 = re.calculate_compounded_position_size(
+            available_cash=40481.37,
+            lot_size=65,
+            option_ltp=141.25,
+            confidence=85.0,
+            stop_loss_pct=16.0,
+            max_risk_per_trade_pct=0.05,
+            account_id="AACN642714",
+        )
+        self.assertEqual(daya_dec3["lots"], 1)
+        self.assertLessEqual(daya_dec3["estimated_trade_risk_inr"], 2025.0)
+
+        # 2. Daya (₹50,000) with ₹100 x 65 option (-12% SL, 85% conf):
+        # 5% risk = ₹2,500; risk/lot = ₹780 => 3 lots (₹2,340 risk <= ₹2,500; ₹19,500 <= ₹25,000 50% cap)
+        daya_normal = re.calculate_compounded_position_size(
+            available_cash=50000.0,
+            lot_size=65,
+            option_ltp=100.0,
+            confidence=85.0,
+            stop_loss_pct=12.0,
+            max_risk_per_trade_pct=0.05,
+            account_id="AACN642714",
+        )
+        self.assertEqual(daya_normal["lots"], 3)
+        self.assertLessEqual(daya_normal["estimated_trade_risk_inr"], 2500.0)
+        self.assertLessEqual(daya_normal["exposure"], 25000.0)
+
+        # 3. Doss (₹9,222) with ₹135 x 65 = ₹8,775 option (-12% SL, 76% conf): keeps 1-lot floor
+        doss = re.calculate_compounded_position_size(
+            available_cash=9222.45,
+            lot_size=65,
+            option_ltp=135.0,
+            confidence=76.0,
+            stop_loss_pct=12.0,
+            max_risk_per_trade_pct=0.05,
+            account_id="AACB779182",
+        )
+        self.assertEqual(doss["lots"], 1)
+        self.assertGreaterEqual(doss["max_budget"], 8775.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

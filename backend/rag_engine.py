@@ -502,6 +502,16 @@ SEED_JOURNAL = [
             "4. Cloud Hygiene & Head-to-Head Revenue Comparator: Persisted Daya's 10.0.0.107/24 secondary IP via systemd ExecStartPre drop-in, enforced 48-hour RSS recency in news_scraper.py, cached unavailable optional ML imports (torch/gymnasium/pykalman), staggered fresh SmartAPI logins by 1.2s, and added /api/observatory/fitt/compare to benchmark Upgraded Core vs. FITT Lean Hybrid vs. FITT Full 10 for max net revenue."
         ),
         "metadata": {"author": "post_mortem", "rule_type": "intraday_tier1_tier2_optimization", "priority": "critical", "date": "2026-12-02"}
+    },
+    {
+        "id": "journal_rule_20261203_five_pct_risk_sizing_cap",
+        "document": (
+            "Trader Rule #33 (03-Dec-2026 Post-Mortem) — 5% Max Risk-Per-Trade Sizing Cap, Small-Account -12% SL Clamp & Open-Position Equity Sync Guard:\n"
+            "1. 5% Max Risk-Per-Trade & 50% Exposure Cap: Never deploy 98% of a multi-lot account into a single -16% SL trade (which caused -15.3% / -₹7,345 single-trade loss on Daya on Dec 3, breaching the 10% daily limit). calculate_compounded_position_size() caps exposure at 50% (high conviction >=80%) or 35% (<80%) and bounds lots by Risk <= AvailableCash * 5% / (LotCost * |SL%|).\n"
+            "2. Small-Account (<= ₹15k) 1-Lot Floor + -12% SL Clamp: Preserves 1-lot affordability for Doss while clamping initial Exchange SL-L to -12.0% whenever 1-lot exposure exceeds 65% of account cash.\n"
+            "3. Open-Position Capital-Sync Guard: /api/cloud/pulse and /api/broker/funds must never overwrite risk_engine limits with post-margin residual cash while a position is open (syncs max(availablecash, net) only when flat)."
+        ),
+        "metadata": {"author": "post_mortem", "rule_type": "five_pct_risk_per_trade_cap", "priority": "critical", "date": "2026-12-03"}
     }
 ]
 

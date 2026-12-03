@@ -1264,16 +1264,18 @@ async def cloud_autonomous_pulse(trigger_cycle: bool = False):
                             combined_cash += c_val
                             combined_net += n_val
                             combined_utilised += u_val
-                            if risk_engine and c_val > 0:
-                                risk_engine.sync_account_capital(acct_id, c_val)
+                            if risk_engine and max(c_val, n_val) > 0:
+                                has_acct_pos = any(v.get("account_id") == acct_id for v in active_live_positions.values())
+                                if not has_acct_pos:
+                                    risk_engine.sync_account_capital(acct_id, max(c_val, n_val))
         if combined_cash > 0 or combined_net > 0:
             funds_summary = {
                 "availablecash": round(combined_cash, 2),
                 "net": round(combined_net, 2),
                 "utiliseddebits": round(combined_utilised, 2),
             }
-            if risk_engine and combined_cash > 0:
-                risk_engine.sync_with_capital(combined_cash)
+            if risk_engine and max(combined_cash, combined_net) > 0 and not active_live_positions:
+                risk_engine.sync_with_capital(max(combined_cash, combined_net))
     except Exception as e:
         logger.debug(f"Cloud pulse broker check error: {e}")
 
@@ -1370,8 +1372,8 @@ async def get_broker_funds():
                 "collateral": collat,
             })
 
-        if risk_engine and total_cash > 0:
-            risk_engine.sync_with_capital(total_cash)
+        if risk_engine and max(total_cash, total_net) > 0 and not active_live_positions:
+            risk_engine.sync_with_capital(max(total_cash, total_net))
 
         return {
             "status": "success",
@@ -5042,20 +5044,35 @@ async def _execute_autopilot_locked(
             acct_lots = 1
             sizing_res = {}
             conf_val = float(analysis.get("confidence") or 70.0)
+            est_regime = analysis.get("regime") or autonomous_state.get("last_regime") or "NOMINAL"
+            est_sent = float((analysis.get("model_scores") or {}).get("sentiment") or 0.0)
+            est_tech = float((analysis.get("model_scores") or {}).get("technical") or 0.0)
+            est_profile = get_hybrid_trailing_profile(
+                est_regime,
+                sentiment_score=est_sent,
+                confidence=conf_val,
+                technical_score=est_tech,
+                spot_atr=float(analysis.get("spot_atr") or 0.0),
+                entry_price=ltp_val if ltp_val > 0 else 120.0
+            )
+            expected_sl_pct = min(12.0, abs(float(est_profile["stop_loss_pct"]))) if acct_cash <= 15000.0 else abs(float(est_profile["stop_loss_pct"]))
             if acct_cash > 0 and risk_engine:
                 sizing_res = risk_engine.calculate_compounded_position_size(
                     available_cash=acct_cash,
                     lot_size=lot_size,
                     option_ltp=ltp_val if ltp_val > 0 else 120.0,
-                    confidence=conf_val
+                    confidence=conf_val,
+                    stop_loss_pct=expected_sl_pct,
+                    max_risk_per_trade_pct=0.05,
+                    account_id=acct_id
                 )
                 acct_lots = sizing_res["lots"]
             else:
                 acct_lots = lots
 
             acct_quantity = acct_lots * lot_size
-            sizing_pct = sizing_res.get("sizing_pct", 0.98 if conf >= 80.0 else 0.50) if acct_cash > 0 and risk_engine else (0.98 if conf >= 80.0 else 0.50)
-            acct_risk_cap = round(acct_cash * sizing_pct, 2) if acct_cash > 0 else float(getattr(config, "MAX_POSITION_SIZE", 50000.0) or 50000.0)
+            sizing_pct = sizing_res.get("sizing_pct", 0.50 if conf >= 80.0 else 0.35) if acct_cash > 0 and risk_engine else (0.50 if conf >= 80.0 else 0.35)
+            acct_risk_cap = round(sizing_res.get("max_budget", acct_cash * sizing_pct), 2) if acct_cash > 0 else float(getattr(config, "MAX_POSITION_SIZE", 50000.0) or 50000.0)
             if acct_cash > 0 and acct_cash <= 15000.0:
                 acct_risk_cap = round(acct_cash * 0.98, 2)  # Floor for Doss (<= ₹15k) to always fund 1 lot
             acct_max_budget = min(acct_risk_cap, acct_cash * 0.98) if acct_cash > 0 else acct_risk_cap * 0.98
@@ -5113,6 +5130,10 @@ async def _execute_autopilot_locked(
                         spot_atr=float(analysis.get("spot_atr") or 0.0),
                         entry_price=fill_price
                     )
+
+                    # Clamp initial SL to -12.0% on small accounts (<= ₹15k) when single-lot exposure > 65% of cash
+                    if acct_cash > 0 and acct_cash <= 15000.0 and (fill_price * actual_filled_qty) > (acct_cash * 0.65):
+                        profile["stop_loss_pct"] = max(float(profile["stop_loss_pct"]), -12.0)
 
                     # CRITICAL P0-2 FIX: Immediately place Exchange-Native Stop-Loss (SL-L) on Angel One right after entry fill
                     exchange_sl_id = None

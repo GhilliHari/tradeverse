@@ -158,53 +158,74 @@ class RiskEngine:
         available_cash: float,
         lot_size: int,
         option_ltp: float,
-        confidence: float = 70.0
+        confidence: float = 70.0,
+        stop_loss_pct: float = 16.0,
+        max_risk_per_trade_pct: float = 0.05,
+        account_id: Optional[str] = None
     ) -> Dict:
         """
-        Calculates Position Sizing with Dynamic Conviction Scaling:
-        - High Conviction (confidence >= 80%): 100% Position Sizing Cap (aggressive compounding)
-        - Normal Setup (confidence < 80%): 50% Position Sizing Cap (defensive risk preservation)
-        - Account Floor: If cash <= ₹10,000 (e.g. Doss), 1 lot is always permitted
-        - Drawdown defense: If daily loss > 0, downsize to 1 lot immediately
+        Calculates Position Sizing bounded by BOTH Exposure Cap and 5% Max Account Risk-Per-Trade:
+        - High Conviction (confidence >= 80%): 50% Max Exposure Cap (never 98%)
+        - Normal Setup (confidence < 80%): 35% Max Exposure Cap
+        - 5% Risk-Per-Trade Cap: Lots <= (AvailableCash * 0.05) / (LotCost * |SL%|)
+        - Small-Account Floor (<= ₹15,000, e.g. Doss): 1 lot permitted when affordable
+        - Per-Account Drawdown Defense: If account daily loss > 0, downsize to 1 lot immediately
         """
         if available_cash <= 0 or lot_size <= 0:
-            return {"lots": 1, "quantity": max(1, lot_size), "exposure": 0.0, "phase": "PRESERVATION_DEFAULT"}
+            return {
+                "lots": 1,
+                "quantity": max(1, lot_size),
+                "exposure": 0.0,
+                "phase": "PRESERVATION_DEFAULT",
+                "max_budget": 0.0,
+                "cost_per_lot": 0.0,
+                "sizing_pct": 0.35,
+                "max_risk_inr": 0.0,
+                "risk_per_lot_inr": 0.0,
+                "estimated_trade_risk_inr": 0.0,
+            }
 
         opt_price = max(10.0, float(option_ltp))
         cost_per_lot = opt_price * lot_size
+        sl_frac = max(0.05, min(0.30, abs(float(stop_loss_pct)) / 100.0))
 
         is_high_conviction = confidence >= 80.0
-        sizing_pct = 0.98 if is_high_conviction else 0.50
-        max_trade_budget = available_cash * sizing_pct
+        sizing_pct = 0.50 if is_high_conviction else 0.35
+        max_risk_inr = round(available_cash * float(max_risk_per_trade_pct), 2)
+        risk_per_lot_inr = round(cost_per_lot * sl_frac, 2)
+        risk_budget_cap = max_risk_inr / sl_frac
+        max_trade_budget = min(available_cash * sizing_pct, risk_budget_cap)
 
-        # For smaller accounts (<= ₹15,000, like Doss), ensure 1 lot is funded even at 50% cap
+        # For smaller accounts (<= ₹15,000, like Doss), ensure 1 lot is funded when affordable
         if available_cash <= 15000.0 and cost_per_lot <= (available_cash * 0.98):
             max_trade_budget = max(max_trade_budget, cost_per_lot)
 
-        # Drawdown defense: If nursing any daily loss today, strictly 1 lot
-        if self.current_daily_loss > 0:
+        # Per-account drawdown defense: if nursing any daily loss today, strictly 1 lot
+        acct_loss = float(self.daily_loss_by_account.get(account_id, 0.0)) if account_id else float(self.current_daily_loss)
+        if acct_loss > 0:
             phase = "DRAWDOWN_DEFENSE (1 Lot Cap)"
             max_allowed_lots = 1
-        elif is_high_conviction:
-            phase = f"HIGH_CONVICTION_100% ({confidence:.0f}% Conviction)"
-            max_allowed_lots = max(1, int(max_trade_budget // cost_per_lot))
         else:
-            phase = f"NORMAL_DEFENSIVE_50% ({confidence:.0f}% Conviction)"
+            phase = f"RISK_CAPPED_5%_{int(sizing_pct * 100)}% ({confidence:.0f}% Conviction)"
             max_allowed_lots = max(1, int(max_trade_budget // cost_per_lot))
 
         raw_lots = int(max_trade_budget // cost_per_lot) if cost_per_lot > 0 else 1
         final_lots = max(1, min(max_allowed_lots, raw_lots))
         final_quantity = final_lots * lot_size
         total_exposure = round(final_quantity * opt_price, 2)
+        estimated_trade_risk_inr = round(total_exposure * sl_frac, 2)
 
         return {
             "lots": final_lots,
             "quantity": final_quantity,
             "exposure": total_exposure,
             "phase": phase,
-            "max_budget": max_trade_budget,
+            "max_budget": round(max_trade_budget, 2),
             "cost_per_lot": round(cost_per_lot, 2),
-            "sizing_pct": sizing_pct
+            "sizing_pct": sizing_pct,
+            "max_risk_inr": max_risk_inr,
+            "risk_per_lot_inr": risk_per_lot_inr,
+            "estimated_trade_risk_inr": estimated_trade_risk_inr,
         }
 
     def validate_order(self, order_details: Dict) -> Dict:

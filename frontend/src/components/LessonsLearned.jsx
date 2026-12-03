@@ -383,6 +383,18 @@ const LessonsLearned = () => {
                 { title: "+12% / +18% (+10% Lock) / +20% T1 Ladder & Pre-Exit SL Reduction", detail: "Eliminated the +18% to +28% TSL dead zone that turned a +20.6% winner (+₹11,856 unrealized) into +2% (+₹1,150), added 30m time-decay trail tightening, and pre-reduced Exchange SL-L quantity BEFORE Target-1 partial scale-outs to prevent Angel One margin/double-sell races." },
                 { title: "OCI 10.0.0.107 Persistence, 48h News Filter & Cloud Latency Cleanup", detail: "Persisted Daya's secondary static IP (10.0.0.107 -> 129.225.113.39) via systemd ExecStartPre drop-in, enforced a 48-hour RSS recency filter in news_scraper.py, cached missing optional ML imports (torch/gymnasium/pykalman), and staggered fresh SmartAPI logins by 1.2s." }
             ]
+        },
+        {
+            category: "26. 5% RISK-PER-TRADE SIZING CAP & OPEN-POSITION EQUITY GUARD (03-DEC-2026)",
+            icon: ShieldCheck,
+            color: "text-amber-400",
+            borderColor: "border-amber-500/20",
+            bgColor: "bg-amber-500/5",
+            items: [
+                { title: "5% Max Account Risk-Per-Trade & 50% Exposure Cap", detail: "Replaced 98% single-trade allocation with Risk <= 5% * Equity / (LotCost * |SL%|) and a hard 50% exposure cap (35% below 80% conviction) so a single -16% SL stop-out never breaches the 10% daily loss circuit breaker." },
+                { title: "Small-Account (<= ₹15k) -12% Initial SL Clamp", detail: "Keeps Doss's 1-lot affordability floor while automatically tightening initial Exchange SL-L to -12.0% whenever 1-lot exposure exceeds 65% of account cash." },
+                { title: "Open-Position Equity Sync Guard", detail: "Prevents /api/cloud/pulse and /api/broker/funds from shrinking RiskEngine daily-loss and position-size caps to residual free cash while a live trade is open." }
+            ]
         }
     ];
 
