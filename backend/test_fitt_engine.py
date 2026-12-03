@@ -255,6 +255,23 @@ class TestFITTStrategyEngine(unittest.TestCase):
         self.assertFalse(_is_recent_pubdate("Fri, 19 Dec 2025 08:00:00 GMT", max_age_hours=48))
         self.assertTrue(_is_recent_pubdate("", max_age_hours=48))
 
+    def test_risk_engine_midnight_rollover_on_status_check(self):
+        from unittest.mock import patch
+        from risk_engine import RiskEngine
+
+        re = RiskEngine(daily_loss_limit=5871.15, max_position_size=58711.5, max_open_positions=1, persist=False)
+        re.last_reset_date = "2026-12-02"
+        re.current_daily_loss = 2739.75
+        re.circuit_breaker_active = True
+        re.trades_today_by_account = {"AACB779182": 1, "AACN642714": 2}
+
+        next_day = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        with patch("risk_engine.get_ist_now", return_value=next_day):
+            st = re.get_risk_status()
+        self.assertEqual(st["circuit_breaker_status"], "NOMINAL")
+        self.assertEqual(st["current_daily_loss"], 0.0)
+        self.assertEqual(st["trades_today_by_account"], {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -106,11 +106,31 @@ class RiskEngine:
         except Exception as e:
             logger.debug(f"Could not restore persisted risk state: {e}")
 
+    def _reset_if_new_day(self, now: Optional[datetime] = None) -> bool:
+        """Automatically resets daily losses, trade counts, and circuit breakers at IST midnight."""
+        ref_now = now or get_ist_now()
+        today_str = ref_now.strftime("%Y-%m-%d")
+        if getattr(self, "last_reset_date", None) != today_str:
+            self.current_daily_loss = 0.0
+            self.trades_today_count = 0
+            self.trades_today_by_account = {}
+            self.daily_loss_by_account = {}
+            self.circuit_breaker_by_account = {}
+            self.last_loss_time_by_account = {}
+            self.last_loss_time = None
+            self.circuit_breaker_active = False
+            self.last_reset_date = today_str
+            self._save_state()
+            logger.info(f"🌅 [RiskEngine] Midnight IST rollover complete for {today_str} — counters reset to NOMINAL.")
+            return True
+        return False
+
     def sync_account_capital(self, account_id: str, available_cash: float):
         """
         Tracks independent per-account capital caps (10% daily loss limit, floored at ₹1,000)
         without clobbering other accounts' limits.
         """
+        self._reset_if_new_day()
         if account_id and available_cash > 0:
             self.daily_loss_limit_by_account[account_id] = max(1000.0, round(available_cash * 0.10, 2))
             self.max_position_size_by_account[account_id] = round(available_cash * 1.00, 2)
@@ -192,18 +212,7 @@ class RiskEngine:
         Validates if an order complies with risk rules (both global and per-account).
         """
         now = get_ist_now()
-        today_str = now.strftime("%Y-%m-%d")
-        if getattr(self, "last_reset_date", None) != today_str:
-            self.current_daily_loss = 0.0
-            self.trades_today_count = 0
-            self.trades_today_by_account = {}
-            self.daily_loss_by_account = {}
-            self.circuit_breaker_by_account = {}
-            self.last_loss_time_by_account = {}
-            self.last_loss_time = None
-            self.circuit_breaker_active = False
-            self.last_reset_date = today_str
-            self._save_state()
+        self._reset_if_new_day(now)
 
         acct_id = order_details.get("account_id")
 
@@ -350,9 +359,10 @@ class RiskEngine:
 
     def get_risk_status(self) -> Dict:
         """
-        Returns the current status of the risk engine.
+        Returns the current status of the risk engine (auto-resetting on a new IST calendar day).
         """
         now = get_ist_now()
+        self._reset_if_new_day(now)
         cool_off_active = False
         remaining_str = "0m"
         if self.last_loss_time:
