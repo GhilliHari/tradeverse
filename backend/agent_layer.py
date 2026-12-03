@@ -571,10 +571,7 @@ class IntelligenceLayer:
         }
 
     def _tft_agent(self, state: AgentState):
-        """Deep Temporal Context Analysis using TFT."""
-        if not self.tft_engine:
-            return {"tft_prediction": "NEUTRAL"}
-        
+        """Deep Temporal Context Analysis using TFT (with CPU-native MTF sequence fallback)."""
         df = state.get('df')
         if df is None or df.empty:
             try:
@@ -582,9 +579,9 @@ class IntelligenceLayer:
                 pipeline = DataPipeline(state['symbol'], lookback_days=60)
                 pipeline.run_full_pipeline()
                 df = pipeline.cleaned_data
-            except:
-                return {"tft_prediction": "NEUTRAL"}
-        
+            except Exception:
+                df = None
+
         tft_pred = "NEUTRAL"
         if self.tft_engine and df is not None and len(df) >= 30:
             try:
@@ -594,8 +591,41 @@ class IntelligenceLayer:
             except Exception as te:
                 logger.warning(f"TFT inference skipped: {te}")
                 tft_pred = "NEUTRAL"
-        
-        return {"tft_prediction": tft_pred, "technical_analysis": state['technical_analysis'] + f" [TFT Context: {tft_pred}]"}
+        elif df is not None and len(df) >= 21 and 'Close' in df.columns:
+            # Rule #34: Pure-NumPy CPU-native sequence & swing-structure fallback when PyTorch TFT is unavailable
+            try:
+                closes = df['Close'].astype(float)
+                e5_s = closes.ewm(span=5, adjust=False).mean()
+                e13_s = closes.ewm(span=13, adjust=False).mean()
+                e21_s = closes.ewm(span=21, adjust=False).mean()
+                e5, e5_prev = float(e5_s.iloc[-1]), float(e5_s.iloc[-2])
+                e13, e13_prev = float(e13_s.iloc[-1]), float(e13_s.iloc[-2])
+                e21 = float(e21_s.iloc[-1])
+
+                ema_score = 1.0 if (e5 > e13 > e21) else (-1.0 if (e5 < e13 < e21) else 0.0)
+                slope_score = 1.0 if (e5 > e5_prev and e13 >= e13_prev) else (-1.0 if (e5 < e5_prev and e13 <= e13_prev) else 0.0)
+
+                swing_score = 0.0
+                if len(df) >= 6 and 'High' in df.columns and 'Low' in df.columns:
+                    recent_high = float(df['High'].iloc[-3:].max())
+                    prev_high = float(df['High'].iloc[-6:-3].max())
+                    recent_low = float(df['Low'].iloc[-3:].min())
+                    prev_low = float(df['Low'].iloc[-6:-3].min())
+                    if recent_high > prev_high and recent_low > prev_low:
+                        swing_score = 1.0
+                    elif recent_high < prev_high and recent_low < prev_low:
+                        swing_score = -1.0
+
+                seq_score = 0.45 * ema_score + 0.30 * slope_score + 0.25 * swing_score
+                tft_pred = "UP" if seq_score >= 0.30 else ("DOWN" if seq_score <= -0.30 else "NEUTRAL")
+                return {
+                    "tft_prediction": tft_pred,
+                    "technical_analysis": state.get('technical_analysis', '') + f" [MTF-Seq Context: {tft_pred} ({seq_score:+.2f})]"
+                }
+            except Exception as se:
+                logger.debug(f"CPU-native MTF sequence fallback skipped: {se}")
+
+        return {"tft_prediction": tft_pred, "technical_analysis": state.get('technical_analysis', '') + f" [TFT Context: {tft_pred}]"}
 
     def _rl_sniper(self, state: AgentState):
         """Reinforcement Learning Sniper node for entry/exit timing."""

@@ -4608,6 +4608,23 @@ async def _execute_autopilot_locked(
             "analysis": analysis
         }
 
+    # Gate 4b: Macro Opposition Veto (Rule #34 — 15d Observatory: 35.6% WR when fighting macro)
+    macro_sig = str(analysis.get("macro_signal") or "NEUTRAL").upper()
+    macro_conf = float(analysis.get("macro_confidence") or 0.0)
+    macro_score = float(model_scores.get("macro") or 0.0)
+    if opt_type == "CE" and ((macro_sig == "BEARISH" and (macro_conf >= 60.0 or macro_conf == 0.0)) or macro_score <= -0.5):
+        return {
+            "status": "HOLD",
+            "reason": f"Macro Opposition Veto: Cannot buy CALL option against BEARISH Macro regime (signal={macro_sig}, conf={macro_conf:.0f}%, score={macro_score:+.2f}) (Rule #34).",
+            "analysis": analysis,
+        }
+    if opt_type == "PE" and ((macro_sig == "BULLISH" and (macro_conf >= 60.0 or macro_conf == 0.0)) or macro_score >= 0.5):
+        return {
+            "status": "HOLD",
+            "reason": f"Macro Opposition Veto: Cannot buy PUT option against BULLISH Macro regime (signal={macro_sig}, conf={macro_conf:.0f}%, score={macro_score:+.2f}) (Rule #34).",
+            "analysis": analysis,
+        }
+
     # Gate 5: Institutional Real-Time Delta OI & PCR Momentum Gate (Rule #16)
     try:
         broker_oi = get_broker_client(config.OWNER_EMAIL)
@@ -4697,6 +4714,28 @@ async def _execute_autopilot_locked(
                 )
     except Exception as fbe:
         logger.debug(f"Futures basis check skipped: {fbe}")
+
+    # Gate 7b: Supportive PCR + Neutral/Bullish Futures False-Breakdown Guard (Rule #34)
+    try:
+        oi_pcr = float((analysis.get("oi_analytics") or {}).get("pcr") or 0.0)
+        fut_a = analysis.get("futures_analytics") or {}
+        if fut_a.get("available") and oi_pcr > 0.0:
+            f_bpct = float(fut_a.get("basis_pct") or 0.0)
+            f_buildup = str(fut_a.get("buildup") or "NEUTRAL_CARRY")
+            if opt_type == "PE" and oi_pcr > 1.05 and f_buildup in ("NEUTRAL_CARRY", "LONG_BUILDUP") and f_bpct > 0.25:
+                return {
+                    "status": "HOLD",
+                    "reason": f"False Breakdown Guard: Blocking PE entry into supportive PCR ({oi_pcr:.2f} > 1.05) + positive futures carry ({f_bpct:+.2f}%, {f_buildup}) (Rule #34).",
+                    "analysis": analysis,
+                }
+            if opt_type == "CE" and oi_pcr < 0.85 and f_buildup in ("SHORT_BUILDUP", "LONG_UNWINDING") and f_bpct < 0.0:
+                return {
+                    "status": "HOLD",
+                    "reason": f"False Breakout Guard: Blocking CE entry into bearish PCR ({oi_pcr:.2f} < 0.85) + bearish futures flow ({f_bpct:+.2f}%, {f_buildup}) (Rule #34).",
+                    "analysis": analysis,
+                }
+    except Exception as fbg_e:
+        logger.debug(f"Gate 7b false-breakdown guard skipped: {fbg_e}")
 
     u_sym = symbol.upper().replace("NSE:", "").replace("NFO:", "")
     base_index = None
@@ -4875,51 +4914,12 @@ async def _execute_autopilot_locked(
             except Exception:
                 continue
 
-        # Universal Weekly Capital-Fit Fallback: if 1 monthly lot on BANKNIFTY/FINNIFTY/MIDCPNIFTY exceeds max_budget
-        # (or hits the 0.28 Delta floor), route into liquid NIFTY 50 weekly options (65 qty) with |Delta| >= 0.25
-        if not stepped_ok and base_index in ("BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
-            try:
-                nf_q = broker.ltp("NSE:NIFTY")
-                nf_spot = float((nf_q.get("NSE:NIFTY") or {}).get("last_price") or 0.0)
-                if nf_spot > 0:
-                    nf_base = int(round(nf_spot / 50.0) * 50)
-                    for step_idx in range(0, 12):
-                        cand_strike = nf_base + (step_idx * 50) if opt_type == "CE" else nf_base - (step_idx * 50)
-                        cand_short = f"NIFTY{cand_strike}{opt_type}"
-                        c_ex, c_sym, c_tok = broker._get_token_and_exchange(f"NFO:{cand_short}")
-                        if not (c_sym and c_tok):
-                            continue
-                        nf_dte = float(broker.get_days_to_expiry(c_ex, c_sym)) if hasattr(broker, "get_days_to_expiry") else 4.0
-                        nf_greeks = _ge.calculate_greeks(S=nf_spot, K=cand_strike, T=max(0.15, nf_dte) / 365.0, v=vix_dec, option_type=opt_type)
-                        if abs(float(nf_greeks.get("Delta") or 0.0)) < 0.25:
-                            break
-                        nf_lot = int(broker.get_lot_size("NFO", cand_short) or 65) if hasattr(broker, "get_lot_size") else 65
-                        c_key = f"{c_ex}:{c_sym}"
-                        c_res = broker.ltp(c_key)
-                        c_ltp = float((c_res.get(c_key) or c_res.get(c_sym) or {}).get("last_price", 0.0) or 0.0)
-                        if c_ltp > 5.0 and (c_ltp * nf_lot) <= max_budget:
-                            logger.info(
-                                f"🎯 [Autopilot] Capital-fitted {base_index} -> NIFTY weekly option {c_sym} "
-                                f"(₹{c_ltp} x {nf_lot} = ₹{c_ltp * nf_lot:.0f} <= ₹{max_budget:.0f}, |Delta|={abs(float(nf_greeks.get('Delta', 0.0))):.2f})"
-                            )
-                            target_symbol = cand_short
-                            target_exchange = c_ex
-                            resolved_symbol = c_sym
-                            ltp_val = c_ltp
-                            lot_size = nf_lot
-                            quantity = nf_lot
-                            eff_spot_price = nf_spot
-                            eff_strike = cand_strike
-                            eff_base_index = "NIFTY"
-                            stepped_ok = True
-                            break
-            except Exception as nfe:
-                logger.debug(f"NIFTY capital-fit fallback skipped: {nfe}")
-
+        # Rule #34: Disabled blind cross-index rerouting (BANKNIFTY/FINNIFTY/MIDCPNIFTY -> NIFTY),
+        # which caused 100% of Dec 2-3 real-money losses (-₹11,553.75).
         if not stepped_ok and (ltp_val * quantity > max_budget):
             return {
                 "status": "HOLD",
-                "reason": f"Delta & Capital Floor Guard: No {base_index}/NIFTY option fits within ₹{max_budget:.0f} while maintaining |Delta| >= 0.25 (Rule #28 — No Deep-OTM Lottery Gambling).",
+                "reason": f"Cross-Index Reroute & Capital Floor Guard: {base_index} exceeds ₹{max_budget:.0f} cap (or |Delta| < 0.28). Skipping rather than blindly substituting NIFTY (Rule #34).",
                 "analysis": analysis,
             }
 
@@ -4938,6 +4938,7 @@ async def _execute_autopilot_locked(
 
             spread_pct = 0.0
             ob_imbalance = 0.5
+            has_live_depth = False
             if hasattr(broker, "quote"):
                 q_key = f"{target_exchange}:{resolved_symbol}"
                 q_res = await asyncio.to_thread(broker.quote, q_key)
@@ -4954,6 +4955,7 @@ async def _execute_autopilot_locked(
                     tot_a = sum(int(x.get("qty") or x.get("quantity") or 0) for x in asks[:5])
                     if (tot_b + tot_a) > 0:
                         ob_imbalance = round(tot_b / float(tot_b + tot_a), 3)
+                        has_live_depth = True
 
             analysis["option_microstructure"] = {
                 "contract": resolved_symbol,
@@ -4987,6 +4989,13 @@ async def _execute_autopilot_locked(
                 return {
                     "status": "HOLD",
                     "reason": f"Illiquid Option Spread Veto: {resolved_symbol} bid-ask spread ({spread_pct:.2f}%) exceeds 5.0% execution safety ceiling (Rule #28).",
+                    "analysis": analysis,
+                }
+
+            if tx_type == "BUY" and has_live_depth and ob_imbalance < 0.45:
+                return {
+                    "status": "HOLD",
+                    "reason": f"Order-Book Seller-Dominance Veto: {resolved_symbol} 5-depth bid imbalance ({ob_imbalance:.2f} < 0.45) shows sellers dominating the option book (Rule #34).",
                     "analysis": analysis,
                 }
 

@@ -248,6 +248,105 @@ class SimulationEngine:
             }
         }
 
+    @staticmethod
+    def _compute_daily_session_vwap(df):
+        """
+        Compute intraday session-reset VWAP grouped by trading date (09:15 IST reset).
+        Falls back to equal-weighted typical price within each session when Yahoo index volume == 0.
+        """
+        import pandas as pd
+        if df is None or df.empty:
+            return pd.Series(dtype=float)
+        if 'High' in df.columns and 'Low' in df.columns:
+            tp = (df['High'].astype(float) + df['Low'].astype(float) + df['Close'].astype(float)) / 3.0
+        else:
+            tp = df['Close'].astype(float)
+
+        session_keys = df.index.normalize() if isinstance(df.index, pd.DatetimeIndex) else pd.Series(0, index=df.index)
+        vol_raw = df['Volume'].astype(float).fillna(0.0).clip(lower=0.0) if 'Volume' in df.columns else pd.Series(0.0, index=df.index)
+        day_vol_sum = vol_raw.groupby(session_keys).transform('sum')
+        eff_vol = vol_raw.where(day_vol_sum > 0, 1.0)
+        return (tp * eff_vol).groupby(session_keys).cumsum() / (eff_vol.groupby(session_keys).cumsum() + 1e-9)
+
+    @staticmethod
+    def compute_mtf_sequence_signal(df_5m) -> Dict:
+        """
+        Rule #34: Zero-cost CPU-native Pure-NumPy/Pandas Multi-Timeframe Sequence & Swing-Structure Sub-Model
+        (5m 3-bar swing structure + 15m EMA-20 anchor + 30m EMA-10 & slope anchor), replacing offline PyTorch TFT.
+        """
+        res = {
+            "score": 0.0,
+            "direction": "NEUTRAL",
+            "swing_5m": 0.0,
+            "is_15m_bullish": False,
+            "is_15m_bearish": False,
+            "is_30m_bullish": False,
+            "is_30m_bearish": False,
+        }
+        if df_5m is None or len(df_5m) < 6:
+            return res
+
+        swing_5m = 0.0
+        try:
+            recent_high = float(df_5m['High'].iloc[-3:].max())
+            prev_high = float(df_5m['High'].iloc[-6:-3].max())
+            recent_low = float(df_5m['Low'].iloc[-3:].min())
+            prev_low = float(df_5m['Low'].iloc[-6:-3].min())
+            if recent_high > prev_high and recent_low > prev_low:
+                swing_5m = 1.0
+            elif recent_high < prev_high and recent_low < prev_low:
+                swing_5m = -1.0
+        except Exception:
+            swing_5m = 0.0
+
+        dir_15m = 0.0
+        is_15m_bullish = False
+        is_15m_bearish = False
+        try:
+            agg_cols = {'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'}
+            if 'Volume' in df_5m.columns:
+                agg_cols['Volume'] = 'sum'
+            df_15m = df_5m.resample('15min').agg(agg_cols).dropna(subset=['Close'])
+            if len(df_15m) >= 4:
+                ema_20_15m = float(df_15m['Close'].ewm(span=20, adjust=False).mean().iloc[-1])
+                close_15m = float(df_15m['Close'].iloc[-1])
+                is_15m_bullish = close_15m > (ema_20_15m * 1.0002)
+                is_15m_bearish = close_15m < (ema_20_15m * 0.9998)
+                dir_15m = 1.0 if is_15m_bullish else (-1.0 if is_15m_bearish else 0.0)
+        except Exception as e15:
+            logger.debug(f"15m MTF trend calculation error: {e15}")
+
+        dir_30m = 0.0
+        is_30m_bullish = False
+        is_30m_bearish = False
+        try:
+            agg_cols = {'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'}
+            if 'Volume' in df_5m.columns:
+                agg_cols['Volume'] = 'sum'
+            df_30m = df_5m.resample('30min').agg(agg_cols).dropna(subset=['Close'])
+            if len(df_30m) >= 4:
+                ema_10_s = df_30m['Close'].ewm(span=10, adjust=False).mean()
+                close_30m = float(df_30m['Close'].iloc[-1])
+                ema_10_now = float(ema_10_s.iloc[-1])
+                ema_10_prev = float(ema_10_s.iloc[-2])
+                is_30m_bullish = (close_30m > (ema_10_now * 1.0003)) and (ema_10_now >= ema_10_prev)
+                is_30m_bearish = (close_30m < (ema_10_now * 0.9997)) and (ema_10_now <= ema_10_prev)
+                dir_30m = 1.0 if is_30m_bullish else (-1.0 if is_30m_bearish else 0.0)
+        except Exception as e30:
+            logger.debug(f"30m MTF trend calculation error: {e30}")
+
+        score = round(max(-1.0, min(1.0, swing_5m * 0.35 + dir_15m * 0.35 + dir_30m * 0.30)), 2)
+        direction = "UP" if score >= 0.30 else ("DOWN" if score <= -0.30 else "NEUTRAL")
+        return {
+            "score": score,
+            "direction": direction,
+            "swing_5m": swing_5m,
+            "is_15m_bullish": is_15m_bullish,
+            "is_15m_bearish": is_15m_bearish,
+            "is_30m_bullish": is_30m_bullish,
+            "is_30m_bearish": is_30m_bearish,
+        }
+
     def evaluate_live_intraday_signal(self, symbol: str = "^NSEBANK", broker=None) -> Dict:
         """
         Fetches live 5-minute candles for `symbol` and evaluates the 5m Intraday Sniper confluence
@@ -278,8 +377,7 @@ class SimulationEngine:
             gain = (delta.where(delta > 0, 0)).rolling(14, min_periods=1).mean()
             loss = (-delta.where(delta < 0, 0)).rolling(14, min_periods=1).mean()
             df_5m['RSI'] = 100 - (100 / (1 + (gain / (loss + 1e-9))))
-            vol_s = df_5m['Volume'] if 'Volume' in df_5m.columns and (df_5m['Volume'] > 0).any() else pd.Series(1.0, index=df_5m.index)
-            df_5m['VWAP'] = (df_5m['Close'] * vol_s).cumsum() / (vol_s.cumsum() + 1e-9)
+            df_5m['VWAP'] = self._compute_daily_session_vwap(df_5m)
             exp1 = df_5m['Close'].ewm(span=12, adjust=False).mean()
             exp2 = df_5m['Close'].ewm(span=26, adjust=False).mean()
             macd = exp1 - exp2
@@ -321,25 +419,19 @@ class SimulationEngine:
             except Exception:
                 pass
 
-            # Higher-Timeframe (15-Minute) Trend Anchor
-            is_15m_bullish = False
-            is_15m_bearish = False
-            try:
-                df_15m = df_5m.resample('15min').agg({
-                    'Open': 'first',
-                    'High': 'max',
-                    'Low': 'min',
-                    'Close': 'last',
-                    'Volume': 'sum'
-                }).dropna()
-                if len(df_15m) >= 4:
-                    df_15m['EMA_20'] = df_15m['Close'].ewm(span=20, adjust=False).mean()
-                    close_15m = float(df_15m['Close'].iloc[-1])
-                    ema_20_15m = float(df_15m['EMA_20'].iloc[-1])
-                    is_15m_bullish = close_15m > (ema_20_15m * 1.0002)
-                    is_15m_bearish = close_15m < (ema_20_15m * 0.9998)
-            except Exception as mtf_e:
-                logger.debug(f"15m MTF trend calculation error: {mtf_e}")
+            # Higher-Timeframe (15m + 30m) Pure-NumPy Sequence & Swing-Structure Sub-Model (Rule #34)
+            mtf_seq = self.compute_mtf_sequence_signal(df_5m)
+            is_15m_bullish = bool(mtf_seq.get("is_15m_bullish", False))
+            is_15m_bearish = bool(mtf_seq.get("is_15m_bearish", False))
+            is_30m_bullish = bool(mtf_seq.get("is_30m_bullish", False))
+            is_30m_bearish = bool(mtf_seq.get("is_30m_bearish", False))
+
+            base_tft = float((eval_res.get("model_scores") or {}).get("tft", 0.0))
+            eval_res.setdefault("model_scores", {})["tft"] = round(
+                max(-1.0, min(1.0, base_tft * 0.50 + float(mtf_seq.get("score", 0.0)) * 0.50)),
+                2,
+            )
+            eval_res["mtf_sequence"] = mtf_seq
 
             if raw_sig in ("BUY_CE", "BUY_PE"):
                 if 45.0 <= rsi_val <= 55.0:
@@ -348,6 +440,12 @@ class SimulationEngine:
                 elif ema_spread_pct < 0.035:
                     eval_res["signal"] = "HOLD"
                     eval_res["regime"] = "LOW_EMA_SPREAD_CHOP"
+                elif raw_sig == "BUY_PE" and (rsi_val < 28.0 or (atr_14 > 0 and (ema_9 - spot_price) > (1.35 * atr_14))):
+                    eval_res["signal"] = "HOLD"
+                    eval_res["regime"] = "OVEREXTENDED_BEAR_CHASE_VETO"
+                elif raw_sig == "BUY_CE" and (rsi_val > 72.0 or (atr_14 > 0 and (spot_price - ema_9) > (1.35 * atr_14))):
+                    eval_res["signal"] = "HOLD"
+                    eval_res["regime"] = "OVEREXTENDED_BULL_CHASE_VETO"
                 elif raw_sig == "BUY_CE" and not (spot_price > ema_9 and ema_9 >= ema_21 and rsi_val > 55.0):
                     eval_res["signal"] = "HOLD"
                     eval_res["regime"] = "WEAK_BULL_CONFLUENCE"
@@ -360,6 +458,12 @@ class SimulationEngine:
                 elif raw_sig == "BUY_PE" and is_15m_bullish:
                     eval_res["signal"] = "HOLD"
                     eval_res["regime"] = "COUNTER_15M_TREND_VETO"
+                elif raw_sig == "BUY_CE" and is_30m_bearish:
+                    eval_res["signal"] = "HOLD"
+                    eval_res["regime"] = "COUNTER_30M_TREND_VETO"
+                elif raw_sig == "BUY_PE" and is_30m_bullish:
+                    eval_res["signal"] = "HOLD"
+                    eval_res["regime"] = "COUNTER_30M_TREND_VETO"
                 elif raw_sig == "BUY_CE" and orb_high is not None and spot_price <= orb_high:
                     eval_res["signal"] = "HOLD"
                     eval_res["regime"] = "INSIDE_15M_ORB_RANGE"
@@ -367,13 +471,19 @@ class SimulationEngine:
                     eval_res["signal"] = "HOLD"
                     eval_res["regime"] = "INSIDE_15M_ORB_RANGE"
 
-            # 15m Alignment Confidence Boost
+            # 15m + 30m Alignment Confidence Boost
             if eval_res.get("signal") == "BUY_CE" and is_15m_bullish:
                 eval_res["confidence"] = min(0.95, round(float(eval_res.get("confidence", 0.70)) + 0.05, 2))
                 eval_res["regime"] = f"{eval_res.get('regime', 'TRENDING')}_15M_ALIGNED"
+                if is_30m_bullish:
+                    eval_res["confidence"] = min(0.95, round(float(eval_res["confidence"]) + 0.03, 2))
+                    eval_res["regime"] = f"{eval_res['regime']}_MTF_30M_ALIGNED"
             elif eval_res.get("signal") == "BUY_PE" and is_15m_bearish:
                 eval_res["confidence"] = min(0.95, round(float(eval_res.get("confidence", 0.70)) + 0.05, 2))
                 eval_res["regime"] = f"{eval_res.get('regime', 'TRENDING')}_15M_ALIGNED"
+                if is_30m_bearish:
+                    eval_res["confidence"] = min(0.95, round(float(eval_res["confidence"]) + 0.03, 2))
+                    eval_res["regime"] = f"{eval_res['regime']}_MTF_30M_ALIGNED"
 
             eval_res["spot_price"] = round(spot_price, 2)
             eval_res["rsi"] = rsi_val
@@ -442,8 +552,7 @@ class SimulationEngine:
             gain = (delta.where(delta > 0, 0)).rolling(14, min_periods=1).mean()
             loss = (-delta.where(delta < 0, 0)).rolling(14, min_periods=1).mean()
             df_5m['RSI'] = 100 - (100 / (1 + (gain / (loss + 1e-9))))
-            vol_s = df_5m['Volume'] if 'Volume' in df_5m.columns and (df_5m['Volume'] > 0).any() else pd.Series(1.0, index=df_5m.index)
-            df_5m['VWAP'] = (df_5m['Close'] * vol_s).cumsum() / (vol_s.cumsum() + 1e-9)
+            df_5m['VWAP'] = self._compute_daily_session_vwap(df_5m)
             exp1 = df_5m['Close'].ewm(span=12, adjust=False).mean()
             exp2 = df_5m['Close'].ewm(span=26, adjust=False).mean()
             macd = exp1 - exp2

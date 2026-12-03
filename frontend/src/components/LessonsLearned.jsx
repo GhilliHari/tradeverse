@@ -395,6 +395,18 @@ const LessonsLearned = () => {
                 { title: "Small-Account (<= ₹15k) -12% Initial SL Clamp", detail: "Keeps Doss's 1-lot affordability floor while automatically tightening initial Exchange SL-L to -12.0% whenever 1-lot exposure exceeds 65% of account cash." },
                 { title: "Open-Position Equity Sync Guard", detail: "Prevents /api/cloud/pulse and /api/broker/funds from shrinking RiskEngine daily-loss and position-size caps to residual free cash while a live trade is open." }
             ]
+        },
+        {
+            category: "27. SIGNAL & SUB-MODEL UPGRADES #1–#5 — RULE #34 (03-DEC-2026 POST-MORTEM)",
+            icon: ShieldAlert,
+            color: "text-rose-400",
+            borderColor: "border-rose-500/20",
+            bgColor: "bg-rose-500/5",
+            items: [
+                { title: "Daily-Reset 09:15 IST VWAP & Anti-Chase Exhaustion Guard", detail: "Replaced the 20-day cumulative VWAP bug in simulation_engine.py with true session-reset VWAP, and vetoed chasing extremes (BUY_PE with RSI < 28 or > 1.35x ATR below EMA-9; BUY_CE with RSI > 72 or > 1.35x ATR above EMA-9)." },
+                { title: "No Blind Cross-Index Rerouting + Active Gate 6/7b Confluence", detail: "Disabled BANKNIFTY/FINNIFTY/MIDCPNIFTY -> NIFTY fallback substitution (100% of Dec 2-3 losses came from rerouted trades), required <= -0.25% / >= +0.25% constituent weighting in Gate 6, and added Gate 7b blocking PE entries into PCR > 1.05 + positive futures carry." },
+                { title: "Zero-Weight Astro, Macro Opposition Veto & Pure-NumPy MTF + OB Imb Guard", detail: "Zero-weighted astro (-2.4% 15d lift), added Gate 4b Macro Opposition Veto + convergence dampening (35.6% WR against macro), replaced offline PyTorch TFT with pure-NumPy 5m+15m+30m sequence scoring, and required Gate 8 5-depth OB Imb >= 0.45 on option BUYs." }
+            ]
         }
     ];
 

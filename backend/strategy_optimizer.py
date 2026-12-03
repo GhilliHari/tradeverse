@@ -106,13 +106,13 @@ class StrategyOptimizer:
         # --- NEW: Dynamic Regime-Based Weighting (Neural Core Upgrade) ---
         # Default Weights
         weights = {
-            "technical": 0.35,  # AI Model Prediction
+            "technical": 0.30,  # AI Model Prediction
             "tft": 0.15,       # Temporal Context
             "rl": 0.10,        # Sniper Timing
             "sentiment": 0.10, # News/Social
             "options": 0.10,   # PCR/OI
             "order_flow": 0.15, # Real-time Bid/Ask Level-2 Tape
-            "macro": 0.05      # Global Cues (USDINR, Brent, DXY)
+            "macro": 0.10      # Global Cues (USDINR, Brent, DXY)
         }
 
         # Override weights based on regime for better predictive accuracy
@@ -145,8 +145,9 @@ class StrategyOptimizer:
                 "tft": 0.10,
                 "rl": 0.15,
                 "sentiment": 0.05,
-                "options": 0.25, # High PCR/Low PCR drives reversals
-                "order_flow": 0.30
+                "options": 0.20, # High PCR/Low PCR drives reversals
+                "order_flow": 0.25,
+                "macro": 0.10
             }
         
         score = 0.0
@@ -224,10 +225,10 @@ class StrategyOptimizer:
             elif ltp < vwap and ema_9 < ema_21:
                 score -= 0.10 # Bearish momentum confirmation
 
-        # --- PILLAR ENHANCEMENTS: Astro, Pattern & Component Leadership ---
+        # --- PILLAR ENHANCEMENTS: Astro (Telemetry Only), Pattern & Component Leadership ---
         astro_val = signals.get('astro_score', 0.0)
         if astro_val != 0:
-            score += (astro_val * 0.08)
+            # Rule #34: Astro zero-weighted in convergence voting after 15-day Observatory showed -2.4% WR lift
             details['astro'] = astro_val
 
         pattern_val = signals.get('pattern_score', 0.0)
@@ -259,6 +260,11 @@ class StrategyOptimizer:
             # Extremely oversold Put-Call ratio: Bear trap risk
             score *= 0.5
             logger.warning("⚠️ Consensus: Bear Trap Risk Detected (Extreme Low PCR)")
+
+        # 2b. Macro Opposition Dampening (Rule #34)
+        if (score > 0 and macro_sig == "BEARISH") or (score < 0 and macro_sig == "BULLISH"):
+            score *= 0.55
+            logger.warning(f"⚠️ Consensus: Macro Opposition Dampening ({macro_sig} opposes score)")
 
         # 3. Regimeconviction scaling
         if regime == "RANGE_BOUND":

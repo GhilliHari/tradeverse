@@ -145,10 +145,10 @@ class ComponentLeaderEngine:
                         "allow": False,
                         "reason": f"Heavyweight Divergence: Top leaders {top_tickers} are both negative ({changes}). Breakout lacks institutional backing."
                     }
-                if weighted_ret < -0.35:
+                if weighted_ret < 0.25:
                     return {
                         "allow": False,
-                        "reason": f"Sector Drag: Constituent weighted return is bearish ({weighted_ret:+.2f}%)."
+                        "reason": f"Weak Bullish Constituent Backing: Weighted return ({weighted_ret:+.2f}%) is below +0.25% active breakout threshold (Rule #34)."
                     }
 
             elif is_bearish:
@@ -158,10 +158,10 @@ class ComponentLeaderEngine:
                         "allow": False,
                         "reason": f"Heavyweight Divergence: Top leaders {top_tickers} are both positive ({changes}). Breakdown lacks institutional backing."
                     }
-                if weighted_ret > 0.35:
+                if weighted_ret > -0.25:
                     return {
                         "allow": False,
-                        "reason": f"Sector Support: Constituent weighted return is bullish ({weighted_ret:+.2f}%)."
+                        "reason": f"Weak Bearish Constituent Backing: Weighted return ({weighted_ret:+.2f}%) is above -0.25% active breakdown threshold (Rule #34)."
                     }
 
             return {

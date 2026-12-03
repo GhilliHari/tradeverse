@@ -512,6 +512,18 @@ SEED_JOURNAL = [
             "3. Open-Position Capital-Sync Guard: /api/cloud/pulse and /api/broker/funds must never overwrite risk_engine limits with post-margin residual cash while a position is open (syncs max(availablecash, net) only when flat)."
         ),
         "metadata": {"author": "post_mortem", "rule_type": "five_pct_risk_per_trade_cap", "priority": "critical", "date": "2026-12-03"}
+    },
+    {
+        "id": "journal_rule_20261203_signal_submodel_upgrades_rule34",
+        "document": (
+            "Trader Rule #34 (03-Dec-2026 Post-Mortem & Signal Upgrades #1-#5) — Daily-Reset VWAP, Anti-Chase Guard, Pure-NumPy MTF Sequence, Active Gate 6/7b/8 & No Blind Rerouting:\n"
+            "1. Daily-Reset Session VWAP & Anti-Chase Guard: Replaced the 20-day cumulative VWAP bug in simulation_engine.py with true 09:15 IST session-reset VWAP, and vetoed overextended chasing entries (BUY_PE when RSI < 28 or spot > 1.35*ATR below EMA-9; BUY_CE when RSI > 72 or spot > 1.35*ATR above EMA-9).\n"
+            "2. Disabled Blind Cross-Index Rerouting & Enforced Gate 6/7b: Removed the fallback that blindly substituted NIFTY weekly contracts for un-affordable BANKNIFTY/FINNIFTY/MIDCPNIFTY signals (100% of Dec 2-3 losses of -₹11,553.75 came from rerouted trades), tightened Gate 6 constituent backing to require <= -0.25% on BUY_PE and >= +0.25% on BUY_CE, and added Gate 7b blocking PE entries into PCR > 1.05 + positive futures carry.\n"
+            "3. Zero-Weight Astro + Macro Opposition Veto: Zero-weighted astro in convergence scoring (-2.4% lift in 15d Observatory) while enforcing Gate 4b Macro Opposition Veto and score dampening (35.6% WR when fighting macro).\n"
+            "4. CPU-Native Pure-NumPy 5m+15m+30m Sequence Sub-Model: Restored the +32.3% WR-lift temporal sequence signal natively on Oracle Cloud via 5m 3-bar swing structure (HH/HL vs LH/LL), 15m EMA-20 anchor, and 30m EMA-10 slope/trend veto, plus a pure-NumPy EMA/swing fallback in agent_layer._tft_agent.\n"
+            "5. Gate 8 Option Order-Book Imbalance Guard: Blocks long option BUY entries when live 5-depth bid pressure (ob_imbalance) is below 0.45 (caught seller-dominated PE tape like 0.42 on Dec 3)."
+        ),
+        "metadata": {"author": "post_mortem", "rule_type": "signal_submodel_upgrades", "priority": "critical", "date": "2026-12-03"}
     }
 ]
 
