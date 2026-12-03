@@ -524,6 +524,16 @@ SEED_JOURNAL = [
             "5. Gate 8 Option Order-Book Imbalance Guard: Blocks long option BUY entries when live 5-depth bid pressure (ob_imbalance) is below 0.45 (caught seller-dominated PE tape like 0.42 on Dec 3)."
         ),
         "metadata": {"author": "post_mortem", "rule_type": "signal_submodel_upgrades", "priority": "critical", "date": "2026-12-03"}
+    },
+    {
+        "id": "journal_rule_20261203_option_a_unlimited_runner_rule35",
+        "document": (
+            "Trader Rule #35 (03-Dec-2026 Exit Optimization) — Option A Empirical Exit Ladder & Unlimited Stage-4 Hyper-Gamma Runner (+100% -> +200%+):\n"
+            "1. Empirical Calibration Across 1,820 Trades (494 NIFTY): 96% of NIFTY winners (>=+12%) never dipped below -12%, while median post-buy peak was +5.09% (only 5.5% reached +20%, vs 12.8% at +15% and 20.4% at +12%). Hard-capping initial Exchange SL-L to -10%..-12% and shifting to BE +8%->+1.5%, Mid +12%->+6%, T1 +15% (50% scale or +10% 1-lot lock), Stage-1 +18%(-6%), Stage-2 +30%(-9%), Stage-3 +50%(-12%), and 20m time-decay tightening lifted NIFTY Profit Factor from 1.91 to 2.16.\n"
+            "2. Unlimited Stage-4 Hyper-Gamma Runner (+100% -> +200%+): Removed the hard target_pct exit ceiling (+60%/+100%) and removed the 90-minute forced exit cap once Exchange SL is locked >= +10%, adding Stage 4 (+100%+ -> Peak - 10% Exchange SL trail) so runners ride unconstrained until trailing SL or 15:20 IST EOD.\n"
+            "3. GEX Wall Trail Tightening: Touching a Call/Put OI wall with pnl >= +18% tightens the Exchange SL trail to Peak - 5% rather than force-exiting, capturing wall rejections while riding wall-breakout gamma squeezes."
+        ),
+        "metadata": {"author": "post_mortem", "rule_type": "exit_ladder_unlimited_runner", "priority": "critical", "date": "2026-12-03"}
     }
 ]
 

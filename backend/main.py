@@ -294,81 +294,85 @@ def get_hybrid_trailing_profile(
     is_high_conviction = abs(technical_score) >= 0.8 or conf_norm >= 0.72 or abs(sentiment_score) >= 0.7
 
     # Calculate ATR-adaptive initial option stop loss if spot ATR and entry price are known
-    base_sl_pct = -15.0
+    # Rule #35: Hard-cap initial SL at -12.0% (96% of NIFTY winners never dip below -12%)
+    base_sl_pct = -12.0
     if spot_atr > 0.0 and entry_price > 0.0:
         atr_opt_pts = 0.75 * spot_atr
         calc_sl = (atr_opt_pts / entry_price) * 100.0
-        # Bound initial SL between -12.0% (strict defense) and -16.0% (disciplined risk limit)
-        base_sl_pct = -round(min(16.0, max(12.0, calc_sl)), 1)
+        # Bound initial SL between -10.0% (strict defense) and -12.0% (data-optimal cap)
+        base_sl_pct = -round(min(12.0, max(10.0, calc_sl)), 1)
 
     now_ist = get_ist_now()
     is_afternoon_theta_zone = now_ist.hour > 13 or (now_ist.hour == 13 and now_ist.minute >= 0)
-    
+
     # 1. Trending Expansion Days (High Momentum / High Conviction Breakout)
     if any(k in reg_upper for k in ("TREND", "EXPANSION", "POWER_HOUR")) or is_high_conviction:
-        target_pct = 100.0 if vix >= 13.0 else 60.0
-        trail_gap = 16.0 if vix >= 18.0 else 13.0
         max_hold = 30 if is_afternoon_theta_zone else 55
         return {
             "regime_profile": "TRENDING_EXPANSION",
-            "target_1_pct": 20.0,           # Earlier Target 1: scale 50% or lock +15% (prevents +20.6% -> +2% giveback)
-            "target_1_ratio": 0.5,          # 50% partial exit on multi-lot positions
-            "target_pct": target_pct,       # Full runner target
-            "stop_loss_pct": base_sl_pct,   # ATR-calibrated stop loss (-12% to -16%)
-            "breakeven_trigger_pct": 12.0,  # Early breakeven lock (+12% -> +2% net profit)
-            "breakeven_lock_pct": 2.0,      # Lock +2.0% net profit (covers STT/brokerage)
-            "mid_profit_trigger_pct": 18.0, # Mid-stage profit lock: eliminates +18% to +28% dead zone
-            "mid_profit_lock_pct": 10.0,    # Immediately lock +10.0% on Exchange SL
-            "stage1_trigger_pct": 22.0,     # Trail begins right after Target 1
-            "stage1_trail_gap": 9.0,        # 9.0% gap
-            "stage2_trigger_pct": 38.0,     # Super-runner engages
-            "stage2_trail_gap": 12.0,       # 12.0% gap
-            "stage3_trigger_pct": 65.0,     # Mega-gamma trail engages
-            "stage3_trail_gap": trail_gap,  # Trail behind peak up to +100%+
-            "max_hold_minutes": max_hold,   # Theta-sensitive hold limit
+            "target_1_pct": 15.0,           # Data-optimal T1 (Option A): 2.3x more partial locks on NIFTY
+            "target_1_ratio": 0.5,          # 50% partial exit on multi-lot; remaining 50% rides uncapped
+            "target_pct": None,             # Rule #35: Unlimited runner (exited only by trailing Exchange SL or 15:20 EOD)
+            "stop_loss_pct": base_sl_pct,   # -10% to -12% data-optimal SL
+            "breakeven_trigger_pct": 8.0,   # Early breakeven lock (+8% -> +1.5% net profit)
+            "breakeven_lock_pct": 1.5,      # Covers STT/brokerage
+            "mid_profit_trigger_pct": 12.0, # Mid-stage profit lock (+12% -> +6.0% SL)
+            "mid_profit_lock_pct": 6.0,
+            "stage1_trigger_pct": 18.0,     # Stage-1 trail engages
+            "stage1_trail_gap": 6.0,
+            "stage2_trigger_pct": 30.0,     # Stage-2 super-runner trail
+            "stage2_trail_gap": 9.0,
+            "stage3_trigger_pct": 50.0,     # Stage-3 mega-gamma trail
+            "stage3_trail_gap": 12.0,
+            "stage4_trigger_pct": 100.0,    # Rule #35: Stage-4 hyper-gamma trail (+100% -> +200%+ uncapped)
+            "stage4_trail_gap": 10.0,
+            "max_hold_minutes": max_hold,
         }
-    
+
     # 2. Volatile / Choppy / High VIX Regimes
     if any(k in reg_upper for k in ("VOLATIL", "CHOP", "CRASH")) or vix >= 18.0:
         max_hold = 18 if is_afternoon_theta_zone else 25
         return {
             "regime_profile": "VOLATILITY_DEFENSE",
-            "target_1_pct": 16.0,           # Swift partial profit taking
+            "target_1_pct": 14.0,
             "target_1_ratio": 0.5,
-            "target_pct": 35.0 if vix >= 18.0 else 30.0,  # Swift target before mean reversion
-            "stop_loss_pct": min(-12.0, base_sl_pct),      # Tighter risk cut (-12.0%)
-            "breakeven_trigger_pct": 10.0,  # Early breakeven lock in choppy conditions
-            "breakeven_lock_pct": 1.5,      # Cover brokerage + 1.5%
-            "mid_profit_trigger_pct": 14.0, # Mid-stage profit lock
-            "mid_profit_lock_pct": 7.0,
-            "stage1_trigger_pct": 18.0,     # Quick trail locks in profit
-            "stage1_trail_gap": 7.0,        # 7.0% gap
-            "stage2_trigger_pct": 28.0,     # Tighter runner lock
-            "stage2_trail_gap": 9.0,        # 9.0% gap
-            "stage3_trigger_pct": 45.0,     # Stage 3 trail
-            "stage3_trail_gap": 11.0,       # 11.0% gap
-            "max_hold_minutes": max_hold,   # Quick exit before theta decay hits
+            "target_pct": None,             # Rule #35: Unlimited runner via tight volatility trail
+            "stop_loss_pct": min(-10.0, base_sl_pct),
+            "breakeven_trigger_pct": 7.0,
+            "breakeven_lock_pct": 1.5,
+            "mid_profit_trigger_pct": 11.0,
+            "mid_profit_lock_pct": 5.5,
+            "stage1_trigger_pct": 16.0,
+            "stage1_trail_gap": 5.5,
+            "stage2_trigger_pct": 26.0,
+            "stage2_trail_gap": 8.0,
+            "stage3_trigger_pct": 45.0,
+            "stage3_trail_gap": 10.0,
+            "stage4_trigger_pct": 100.0,
+            "stage4_trail_gap": 9.0,
+            "max_hold_minutes": max_hold,
         }
 
     # 3. Standard / Balanced Market Regimes (Low VIX defense)
-    target_bal = 40.0 if vix < 12.5 else 60.0
     max_hold = 25 if is_afternoon_theta_zone else 40
     return {
         "regime_profile": "BALANCED_NOMINAL",
-        "target_1_pct": 18.0,               # Earlier Target 1 partial scale
+        "target_1_pct": 15.0,
         "target_1_ratio": 0.5,
-        "target_pct": target_bal,           # Target 2 runner
-        "stop_loss_pct": base_sl_pct if base_sl_pct != -16.0 else -14.0,
-        "breakeven_trigger_pct": 12.0,      # Early breakeven trigger
-        "breakeven_lock_pct": 2.0,          # Covers brokerage + STT + net profit
-        "mid_profit_trigger_pct": 16.0,     # Mid-stage profit lock
-        "mid_profit_lock_pct": 8.0,
-        "stage1_trigger_pct": 20.0,
-        "stage1_trail_gap": 8.0,
-        "stage2_trigger_pct": 34.0,
-        "stage2_trail_gap": 10.0,
-        "stage3_trigger_pct": 55.0,
-        "stage3_trail_gap": 13.0,
+        "target_pct": None,                 # Rule #35: Unlimited runner
+        "stop_loss_pct": base_sl_pct,
+        "breakeven_trigger_pct": 8.0,
+        "breakeven_lock_pct": 1.5,
+        "mid_profit_trigger_pct": 12.0,
+        "mid_profit_lock_pct": 6.0,
+        "stage1_trigger_pct": 18.0,
+        "stage1_trail_gap": 6.0,
+        "stage2_trigger_pct": 30.0,
+        "stage2_trail_gap": 9.0,
+        "stage3_trigger_pct": 50.0,
+        "stage3_trail_gap": 12.0,
+        "stage4_trigger_pct": 100.0,
+        "stage4_trail_gap": 10.0,
         "max_hold_minutes": max_hold,
     }
 
@@ -396,8 +400,9 @@ def record_live_trade_to_observatory(
         now = get_ist_now()
         entry_time = _ensure_ist(tracked.get("entry_time") or now)
         entry_price = float(tracked.get("entry_price") or exit_price or 0.0)
-        target_pct = float(tracked.get("target_pct", 20.0))
-        sl_pct = float(tracked.get("stop_loss_pct", -5.0))
+        raw_t_pct = tracked.get("target_pct")
+        target_pct = float(raw_t_pct if raw_t_pct is not None else (tracked.get("target_1_pct") or 15.0))
+        sl_pct = float(tracked.get("stop_loss_pct", -12.0))
         regime = tracked.get("regime_profile") or autonomous_state.get("last_regime") or "NOMINAL"
         analysis = tracked.get("analysis") or {}
         confidence = float(analysis.get("confidence") or 0.85)
@@ -533,25 +538,28 @@ async def monitor_live_positions_step():
                             "peak_price": entry_price,
                             "regime_profile": profile["regime_profile"],
                             "stop_loss_pct": profile["stop_loss_pct"],
-                            "target_1_pct": profile.get("target_1_pct", 24.0),
+                            "target_1_pct": profile.get("target_1_pct", 15.0),
                             "target_1_ratio": profile.get("target_1_ratio", 0.5),
                             "target_1_scaled": False,
                             "target_pct": profile["target_pct"],
                             "breakeven_trigger_pct": profile["breakeven_trigger_pct"],
                             "breakeven_lock_pct": profile["breakeven_lock_pct"],
-                            "mid_profit_trigger_pct": profile.get("mid_profit_trigger_pct", 18.0),
-                            "mid_profit_lock_pct": profile.get("mid_profit_lock_pct", 10.0),
+                            "mid_profit_trigger_pct": profile.get("mid_profit_trigger_pct", 12.0),
+                            "mid_profit_lock_pct": profile.get("mid_profit_lock_pct", 6.0),
                             "stage1_trigger_pct": profile["stage1_trigger_pct"],
                             "stage1_trail_gap": profile["stage1_trail_gap"],
                             "stage2_trigger_pct": profile["stage2_trigger_pct"],
                             "stage2_trail_gap": profile["stage2_trail_gap"],
-                            "stage3_trigger_pct": profile.get("stage3_trigger_pct", 75.0),
-                            "stage3_trail_gap": profile.get("stage3_trail_gap", 18.0),
+                            "stage3_trigger_pct": profile.get("stage3_trigger_pct", 50.0),
+                            "stage3_trail_gap": profile.get("stage3_trail_gap", 12.0),
+                            "stage4_trigger_pct": profile.get("stage4_trigger_pct", 100.0),
+                            "stage4_trail_gap": profile.get("stage4_trail_gap", 10.0),
                             "max_hold_minutes": profile["max_hold_minutes"],
                             "exchange_sl_id": None,
                         }
                         tracked = active_live_positions[pos_key]
-                        logger.info(f"📊 [LivePositionMonitor] Initialized {profile['regime_profile']} exit profile for [{acct_id}] {tsym}: Target-1 +{profile.get('target_1_pct', 24)}%, Runner +{profile['target_pct']}%, Breakeven @ +{profile['breakeven_trigger_pct']}%, Hold {profile['max_hold_minutes']}m")
+                        runner_lbl = f"+{profile['target_pct']}%" if profile.get("target_pct") is not None else "UNLIMITED (Stage-4 Trail)"
+                        logger.info(f"📊 [LivePositionMonitor] Initialized {profile['regime_profile']} exit profile for [{acct_id}] {tsym}: Target-1 +{profile.get('target_1_pct', 15)}%, Runner {runner_lbl}, Breakeven @ +{profile['breakeven_trigger_pct']}%, Hold {profile['max_hold_minutes']}m")
                     else:
                         tracked["entry_time"] = entry_time
                         tracked["product"] = pos_product
@@ -604,20 +612,22 @@ async def monitor_live_positions_step():
                     pnl_inr = (ltp_val - entry_price) * net_qty
                     elapsed_mins = (now - entry_time).total_seconds() / 60.0
 
-                    # Hybrid Dynamic Ratcheting Trailing Stop-Loss (with Mid-Stage Profit Lock & 30m Time-Decay Tightening)
-                    current_sl_pct = float(tracked.get("stop_loss_pct", -16.0))
+                    # Hybrid Dynamic Ratcheting Trailing Stop-Loss (Option A + Unlimited Stage-4 Hyper-Gamma Runner, Rule #35)
+                    current_sl_pct = float(tracked.get("stop_loss_pct", -12.0))
                     prev_sl_pct = current_sl_pct
-                    be_trigger = float(tracked.get("breakeven_trigger_pct", 12.0))
-                    be_lock = float(tracked.get("breakeven_lock_pct", 2.0))
-                    mid_trigger = float(tracked.get("mid_profit_trigger_pct", 18.0))
-                    mid_lock = float(tracked.get("mid_profit_lock_pct", 10.0))
-                    time_tighten = 0.60 if (elapsed_mins >= 30.0 and pnl_pct > 5.0) else 1.0
-                    st1_trigger = float(tracked.get("stage1_trigger_pct", 22.0))
-                    st1_gap = round(float(tracked.get("stage1_trail_gap", 9.0)) * time_tighten, 2)
-                    st2_trigger = float(tracked.get("stage2_trigger_pct", 38.0))
-                    st2_gap = round(float(tracked.get("stage2_trail_gap", 12.0)) * time_tighten, 2)
-                    st3_trigger = float(tracked.get("stage3_trigger_pct", 65.0))
-                    st3_gap = round(float(tracked.get("stage3_trail_gap", 15.0)) * time_tighten, 2)
+                    be_trigger = float(tracked.get("breakeven_trigger_pct", 8.0))
+                    be_lock = float(tracked.get("breakeven_lock_pct", 1.5))
+                    mid_trigger = float(tracked.get("mid_profit_trigger_pct", 12.0))
+                    mid_lock = float(tracked.get("mid_profit_lock_pct", 6.0))
+                    time_tighten = 0.65 if (elapsed_mins >= 20.0 and pnl_pct > 3.0) else 1.0
+                    st1_trigger = float(tracked.get("stage1_trigger_pct", 18.0))
+                    st1_gap = round(float(tracked.get("stage1_trail_gap", 6.0)) * time_tighten, 2)
+                    st2_trigger = float(tracked.get("stage2_trigger_pct", 30.0))
+                    st2_gap = round(float(tracked.get("stage2_trail_gap", 9.0)) * time_tighten, 2)
+                    st3_trigger = float(tracked.get("stage3_trigger_pct", 50.0))
+                    st3_gap = round(float(tracked.get("stage3_trail_gap", 12.0)) * time_tighten, 2)
+                    st4_trigger = float(tracked.get("stage4_trigger_pct", 100.0))
+                    st4_gap_eff = max(8.0, round(float(tracked.get("stage4_trail_gap", 10.0)) * time_tighten, 2))
 
                     if peak_pct >= be_trigger and current_sl_pct < be_lock:
                         current_sl_pct = be_lock
@@ -627,13 +637,18 @@ async def monitor_live_positions_step():
                         current_sl_pct = mid_lock
                         logger.info(f"💰 [LivePositionMonitor] Mid-Stage Profit Lock activated for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
 
-                    if elapsed_mins >= 30.0 and peak_pct >= 12.0 and pnl_pct > 5.0:
-                        time_lock = round(peak_pct - 6.0, 2)
+                    if elapsed_mins >= 20.0 and peak_pct >= 8.0 and pnl_pct > 3.0:
+                        time_lock = round(peak_pct - 4.5, 2)
                         if time_lock > current_sl_pct:
                             current_sl_pct = time_lock
-                            logger.info(f"⏱️ [LivePositionMonitor] 30m Time-Decay Trail tightened for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
+                            logger.info(f"⏱️ [LivePositionMonitor] 20m Time-Decay Trail tightened for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
 
-                    if peak_pct >= st3_trigger:
+                    if peak_pct >= st4_trigger:
+                        trail_sl_pct = round(peak_pct - st4_gap_eff, 2)
+                        if trail_sl_pct > current_sl_pct:
+                            current_sl_pct = trail_sl_pct
+                            logger.info(f"🔥 [LivePositionMonitor] Stage-4 Hyper-Gamma Trail raised for [{acct_id}] {tsym} (Peak: +{peak_pct:.2f}% -> SL locked at +{current_sl_pct:.2f}%)")
+                    elif peak_pct >= st3_trigger:
                         trail_sl_pct = round(peak_pct - st3_gap, 2)
                         if trail_sl_pct > current_sl_pct:
                             current_sl_pct = trail_sl_pct
@@ -676,7 +691,7 @@ async def monitor_live_positions_step():
                         await _sync_exchange_sl(current_sl_pct, abs(net_qty))
 
                     # 5. Staged Partial Profit Taking (Target 1 Scale-Out or 1-Lot Profit Lock)
-                    t1_pct = float(tracked.get("target_1_pct", 24.0))
+                    t1_pct = float(tracked.get("target_1_pct", 15.0))
                     t1_ratio = float(tracked.get("target_1_ratio", 0.5))
                     has_scaled = tracked.get("target_1_scaled", False)
 
@@ -750,7 +765,7 @@ async def monitor_live_positions_step():
                                 # Partial exit did not fill; restore Exchange SL back to full position qty
                                 await _sync_exchange_sl(current_sl_pct, cur_qty)
                         else:
-                            single_lot_lock = 12.0 if "VOLATIL" in tracked.get("regime_profile", "") else 15.0
+                            single_lot_lock = 9.0 if "VOLATIL" in tracked.get("regime_profile", "") else 10.0
                             if current_sl_pct < single_lot_lock:
                                 current_sl_pct = single_lot_lock
                                 tracked["stop_loss_pct"] = current_sl_pct
@@ -773,18 +788,20 @@ async def monitor_live_positions_step():
                     elif pnl_pct <= current_sl_pct:
                         exit_reason = f"STOP-LOSS / TRAILING-LOCK HIT ({pnl_pct:+.1f}% <= {current_sl_pct:+.1f}%) | PnL: ₹{pnl_inr:+.2f}"
                         exit_urgency = "EMERGENCY"
-                    elif pnl_pct >= tracked.get("target_pct", 30.0):
+                    elif tracked.get("target_pct") is not None and pnl_pct >= float(tracked.get("target_pct")):
                         exit_reason = f"RUNNER TARGET HIT ({pnl_pct:+.1f}%) | PnL: ₹{pnl_inr:+.2f}"
                         exit_urgency = "NORMAL"
                     elif elapsed_mins >= tracked.get("max_hold_minutes", 35):
                         is_locked_in_profit = current_sl_pct >= be_lock
-                        if is_locked_in_profit and elapsed_mins < 90.0:
+                        if current_sl_pct >= 10.0:
+                            logger.debug(f"🔥 [LivePositionMonitor] Unlimited Runner Exemption active for [{acct_id}] {tsym} ({elapsed_mins:.1f}m): Locked at +{current_sl_pct:.2f}%. Riding until trailing SL or 15:20 EOD.")
+                        elif is_locked_in_profit and elapsed_mins < 90.0:
                             logger.debug(f"🏃 [LivePositionMonitor] Runner Exemption active for [{acct_id}] {tsym} ({elapsed_mins:.1f}m): Locked at +{current_sl_pct:.2f}%. Continuing trail.")
                         else:
                             exit_reason = f"TIME-EXIT ({int(elapsed_mins)}m) | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
                             exit_urgency = "NORMAL"
 
-                    # 6. Institutional GEX Wall-Aware Structural Exits (Check BANK/FIN/MID before NIFTY!)
+                    # 6. Institutional GEX Wall-Aware Trail Tightening (Rule #35: tighten to Peak-5% instead of force-exiting walls)
                     if not exit_reason and pnl_pct >= 18.0:
                         try:
                             from gex_engine import gex_engine
@@ -811,14 +828,21 @@ async def monitor_live_positions_step():
                             if spot_ref > 0.0:
                                 is_ce = "CE" in tsym.upper()
                                 is_pe = "PE" in tsym.upper()
-                                if is_ce and c_wall > 0.0 and (spot_ref >= c_wall - 12.0):
-                                    exit_reason = f"GEX CALL WALL RESISTANCE REACHED ({int(c_wall)}) | Spot {spot_ref:.1f} | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
-                                    exit_urgency = "NORMAL"
-                                elif is_pe and p_wall > 0.0 and (spot_ref <= p_wall + 12.0):
-                                    exit_reason = f"GEX PUT WALL SUPPORT REACHED ({int(p_wall)}) | Spot {spot_ref:.1f} | PnL: ₹{pnl_inr:+.2f} ({pnl_pct:+.1f}%)"
-                                    exit_urgency = "NORMAL"
+                                hit_call_wall = is_ce and c_wall > 0.0 and (spot_ref >= c_wall - 12.0)
+                                hit_put_wall = is_pe and p_wall > 0.0 and (spot_ref <= p_wall + 12.0)
+                                if hit_call_wall or hit_put_wall:
+                                    wall_sl_pct = round(peak_pct - 5.0, 2)
+                                    if wall_sl_pct > current_sl_pct:
+                                        current_sl_pct = wall_sl_pct
+                                        tracked["stop_loss_pct"] = current_sl_pct
+                                        await _sync_exchange_sl(current_sl_pct, abs(net_qty))
+                                        wall_lbl = f"Call Wall {int(c_wall)}" if hit_call_wall else f"Put Wall {int(p_wall)}"
+                                        logger.info(f"🧱 [LivePositionMonitor] GEX Wall Tighten ({wall_lbl}) for [{acct_id}] {tsym}: Spot {spot_ref:.1f} -> Trail tightened to +{current_sl_pct:.2f}% (Peak: +{peak_pct:.2f}%)")
+                                    if pnl_pct <= current_sl_pct:
+                                        exit_reason = f"STOP-LOSS / TRAILING-LOCK HIT AFTER GEX WALL ({pnl_pct:+.1f}% <= {current_sl_pct:+.1f}%) | PnL: ₹{pnl_inr:+.2f}"
+                                        exit_urgency = "EMERGENCY"
                         except Exception as gex_err:
-                            logger.debug(f"GEX structural exit check non-fatal: {gex_err}")
+                            logger.debug(f"GEX structural trail tighten non-fatal: {gex_err}")
 
                     if exit_reason:
                         # Cancel pending exchange SL order AND re-verify open netqty so we NEVER double-sell!
@@ -5223,20 +5247,22 @@ async def _execute_autopilot_locked(
                     "peak_price": fill_price,
                     "regime_profile": profile["regime_profile"],
                     "stop_loss_pct": profile["stop_loss_pct"],
-                    "target_1_pct": profile.get("target_1_pct", 24.0),
+                    "target_1_pct": profile.get("target_1_pct", 15.0),
                     "target_1_ratio": profile.get("target_1_ratio", 0.5),
                     "target_1_scaled": False,
                     "target_pct": profile["target_pct"],
                     "breakeven_trigger_pct": profile["breakeven_trigger_pct"],
                     "breakeven_lock_pct": profile["breakeven_lock_pct"],
-                    "mid_profit_trigger_pct": profile.get("mid_profit_trigger_pct", 18.0),
-                    "mid_profit_lock_pct": profile.get("mid_profit_lock_pct", 10.0),
+                    "mid_profit_trigger_pct": profile.get("mid_profit_trigger_pct", 12.0),
+                    "mid_profit_lock_pct": profile.get("mid_profit_lock_pct", 6.0),
                     "stage1_trigger_pct": profile["stage1_trigger_pct"],
                     "stage1_trail_gap": profile["stage1_trail_gap"],
                     "stage2_trigger_pct": profile["stage2_trigger_pct"],
                     "stage2_trail_gap": profile["stage2_trail_gap"],
-                    "stage3_trigger_pct": profile.get("stage3_trigger_pct", 75.0),
-                    "stage3_trail_gap": profile.get("stage3_trail_gap", 18.0),
+                    "stage3_trigger_pct": profile.get("stage3_trigger_pct", 50.0),
+                    "stage3_trail_gap": profile.get("stage3_trail_gap", 12.0),
+                    "stage4_trigger_pct": profile.get("stage4_trigger_pct", 100.0),
+                    "stage4_trail_gap": profile.get("stage4_trail_gap", 10.0),
                     "max_hold_minutes": profile["max_hold_minutes"],
                     "exchange_sl_id": exchange_sl_id,
                     "analysis": analysis,
@@ -5276,12 +5302,13 @@ async def _execute_autopilot_locked(
                 spot_atr=float(analysis.get("spot_atr") or 0.0),
                 entry_price=executed_accounts[0]["fill_price"]
             )
+            runner_disp = f"+{ref_profile['target_pct']}%" if ref_profile.get("target_pct") is not None else "UNLIMITED (Stage-4 Trail)"
             notifier.notify_sync(
                 f"⚡ *Parallel Copy-Trade Executed (Zero Latency)*\n"
                 f"📊 *Contract:* `{resolved_symbol}` ({tx_type})\n"
                 f"👥 *Accounts Synchronized ({len(executed_accounts)}):*\n" +
                 "\n".join(acct_bullets) + "\n"
-                f"🎯 *Profile:* `{ref_profile['regime_profile']}` | Target: `+{ref_profile['target_pct']}%` | SL: `{ref_profile['stop_loss_pct']}%`"
+                f"🎯 *Profile:* `{ref_profile['regime_profile']}` | T1: `+{ref_profile['target_1_pct']}%` | Runner: `{runner_disp}` | SL: `{ref_profile['stop_loss_pct']}%`"
             )
 
         if not executed_accounts:

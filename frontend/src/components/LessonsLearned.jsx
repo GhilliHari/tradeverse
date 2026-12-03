@@ -407,6 +407,18 @@ const LessonsLearned = () => {
                 { title: "No Blind Cross-Index Rerouting + Active Gate 6/7b Confluence", detail: "Disabled BANKNIFTY/FINNIFTY/MIDCPNIFTY -> NIFTY fallback substitution (100% of Dec 2-3 losses came from rerouted trades), required <= -0.25% / >= +0.25% constituent weighting in Gate 6, and added Gate 7b blocking PE entries into PCR > 1.05 + positive futures carry." },
                 { title: "Zero-Weight Astro, Macro Opposition Veto & Pure-NumPy MTF + OB Imb Guard", detail: "Zero-weighted astro (-2.4% 15d lift), added Gate 4b Macro Opposition Veto + convergence dampening (35.6% WR against macro), replaced offline PyTorch TFT with pure-NumPy 5m+15m+30m sequence scoring, and required Gate 8 5-depth OB Imb >= 0.45 on option BUYs." }
             ]
+        },
+        {
+            category: "28. OPTION A EXIT LADDER & UNLIMITED STAGE-4 RUNNER — RULE #35 (03-DEC-2026)",
+            icon: TrendingUp,
+            color: "text-emerald-400",
+            borderColor: "border-emerald-500/20",
+            bgColor: "bg-emerald-500/5",
+            items: [
+                { title: "Data-Calibrated Option A Ladder (-12% SL, BE +8%->+1.5%, Mid +12%->+6%, T1 +15%)", detail: "Across 494 NIFTY trades, 96% of winners (>=+12%) never dipped below -12% and only 5.5% reached +20%. Recalibrated SL cap to -12%, BE to +8% (+1.5%), Mid to +12% (+6%), T1 to +15% (50% scale or +10% 1-lot lock), and 20m time-decay tighten, lifting NIFTY Profit Factor from 1.91 to 2.16." },
+                { title: "Unlimited Stage-4 Hyper-Gamma Runner (+100% -> +200%+)", detail: "Removed hard target_pct caps (+60%/+100%) and removed the 90m time-exit cutoff once Exchange SL is locked >= +10%, adding Stage 4 (+100%+ -> Peak - 10% trail) so runners ride unconstrained until trailing SL or 15:20 IST EOD." },
+                { title: "GEX Wall Trail-Tightening Instead of Force-Exit", detail: "When pnl >= +18% near a Call/Put OI wall, tightens Exchange SL to Peak - 5% instead of force-exiting immediately, capturing wall rejections while riding wall-breakout squeezes." }
+            ]
         }
     ];
 
