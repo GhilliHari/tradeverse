@@ -1,0 +1,20 @@
+{
+  "date": "2026-12-04",
+  "current_daily_loss": 0.0,
+  "trades_today_count": 0,
+  "trades_today_by_account": {},
+  "daily_loss_by_account": {},
+  "daily_loss_limit_by_account": {
+    "AACB779182": 1000.0,
+    "AACN642714": 4047.44
+  },
+  "max_position_size_by_account": {
+    "AACB779182": 9215.1,
+    "AACN642714": 40474.39
+  },
+  "circuit_breaker_active": false,
+  "circuit_breaker_by_account": {},
+  "last_loss_time": null,
+  "last_loss_time_by_account": {},
+  "processed_trade_ids": []
+}

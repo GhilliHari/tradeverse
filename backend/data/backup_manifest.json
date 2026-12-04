@@ -1,10 +1,10 @@
 {
-  "updated_at": "2026-11-30T15:35:18.039086",
+  "updated_at": "2026-12-04T15:35:16.691250",
   "repo": "GhilliHari/tradeverse",
   "branch": "main",
   "raw_base_url": "https://raw.githubusercontent.com/GhilliHari/tradeverse/main",
-  "latest_session_date": "2026-11-30",
-  "observatory_files_count": 51,
+  "latest_session_date": "2026-12-04",
+  "observatory_files_count": 55,
   "observatory_files": [
     "simulation_2026-08-14.json",
     "simulation_2026-08-18.json",
@@ -56,7 +56,11 @@
     "simulation_2026-11-25.json",
     "simulation_2026-11-26.json",
     "simulation_2026-11-27.json",
-    "simulation_2026-11-30.json"
+    "simulation_2026-11-30.json",
+    "simulation_2026-12-01.json",
+    "simulation_2026-12-02.json",
+    "simulation_2026-12-03.json",
+    "simulation_2026-12-04.json"
   ],
   "market_cache_files_count": 39,
   "market_cache_files": [
@@ -100,7 +104,7 @@
     "USDINRX_1d.csv",
     "USDINRX_NSEI_BZF_DXY.NYB_1d.csv"
   ],
-  "paper_trades_entries": 6885,
-  "all_time_closed_trades": 3437,
-  "all_time_pnl": 1509840.54
+  "paper_trades_entries": 7777,
+  "all_time_closed_trades": 3883,
+  "all_time_pnl": 1727410.19
 }
